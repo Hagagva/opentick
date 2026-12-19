@@ -10,7 +10,7 @@
 :root{--bg:#0c0e13;--panel:#12151c;--panel2:#171b24;--border:#222836;--text:#d7dce5;--muted:#7d8698;--dim:#4b5366;--up:#16c784;--down:#ea3943;--accent:#16c784;--blue:#3b82f6;--orange:#f59e0b;--purple:#a78bfa;--grid:#161a22;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
-body{background:var(--bg);color:var(--text);font:12px/1.4 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;display:grid;grid-template-rows:42px minmax(0,1fr) 230px;height:100dvh}
+body{background:var(--bg);color:var(--text);font:12px/1.4 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;display:grid;grid-template-rows:42px minmax(0,1fr) clamp(120px,28vh,230px);height:100dvh}
 button,input,select{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer}
 .mono{font-family:var(--mono)}
