@@ -1,0 +1,169 @@
+//! OpenTick's shared domain types.
+//!
+//! This crate is plain Rattle: every function here is `#[total]` and its `ensures`
+//! clauses are checked by AnTT when the crate builds. It holds data and no arithmetic,
+//! so the checked core stays small and every other crate can depend on it.
+
+#![targets("x86_64-linux")]
+
+/// Fixed-point scale for prices and quantities: 1.000000 is 1_000_000 micro-units.
+pub const PRICE_SCALE: i64 = 1_000_000;
+/// Starting paper balance, $100,000.00 in micro-units.
+pub const INITIAL_EQUITY_MICRO: i64 = 100_000_000_000;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Timeframe {
+    M1,
+    M5,
+    M15,
+    M30,
+    H1,
+    H4,
+    D1,
+    W1,
+}
+
+impl Timeframe {
+    /// Length of one bar in seconds. Never zero, so it is always safe to divide by.
+    #[total]
+    pub fn interval_secs(self) -> u64
+        ensures { 0 < result }
+    {
+        match self {
+            Timeframe::M1 => 60,
+            Timeframe::M5 => 300,
+            Timeframe::M15 => 900,
+            Timeframe::M30 => 1_800,
+            Timeframe::H1 => 3_600,
+            Timeframe::H4 => 14_400,
+            Timeframe::D1 => 86_400,
+            Timeframe::W1 => 604_800,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Candle {
+    pub time: u64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Side {
+    Long,
+    Short,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OrderKind {
+    Market,
+    Limit,
+    Stop,
+    StopLimit,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OrderStatus {
+    Pending,
+    Filled,
+    Cancelled,
+    Rejected,
+}
+
+#[derive(Drop, Clone)]
+pub struct Instrument {
+    pub id: u32,
+    pub symbol: String,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub tick_size_micro: i64,
+    pub contract_size_micro: i64,
+    pub max_leverage: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct Order {
+    pub id: u64,
+    pub symbol_id: u32,
+    pub side: Side,
+    pub kind: OrderKind,
+    pub status: OrderStatus,
+    pub qty_micro: i64,
+    pub limit_price_micro: i64,
+    pub stop_price_micro: i64,
+    pub sl_micro: i64,
+    pub tp_micro: i64,
+    /// Margin set aside while the order is pending, so free margin stays honest.
+    pub reserved_margin_micro: i64,
+    pub created_ms: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Position {
+    pub id: u64,
+    pub symbol_id: u32,
+    pub side: Side,
+    pub qty_micro: i64,
+    pub entry_micro: i64,
+    pub current_micro: i64,
+    pub sl_micro: i64,
+    pub tp_micro: i64,
+    pub margin_micro: i64,
+    pub unrealized_pnl_micro: i64,
+    pub opened_ms: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Fill {
+    pub id: u64,
+    pub order_id: u64,
+    pub symbol_id: u32,
+    pub side: Side,
+    pub qty_micro: i64,
+    pub price_micro: i64,
+    pub fee_micro: i64,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    Manual,
+    StopLoss,
+    TakeProfit,
+}
+
+#[derive(Copy, Clone)]
+pub struct ClosedPosition {
+    pub id: u64,
+    pub symbol_id: u32,
+    pub side: Side,
+    pub qty_micro: i64,
+    pub entry_micro: i64,
+    pub exit_micro: i64,
+    pub realized_pnl_micro: i64,
+    pub fee_micro: i64,
+    pub reason: CloseReason,
+    pub closed_ms: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct AccountSnapshot {
+    pub balance_micro: i64,
+    pub equity_micro: i64,
+    pub margin_used_micro: i64,
+    pub free_margin_micro: i64,
+    pub realized_pnl_micro: i64,
+    pub unrealized_pnl_micro: i64,
+}
+
+/// Clamps a signed amount at zero, for free margin that must never show as negative.
+#[total]
+pub fn clamp_non_negative(x: i64) -> i64
+    ensures { pos 0 ≤ℤ result }
+{
+    if x < 0 { 0 } else { x }
+}

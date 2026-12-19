@@ -1,0 +1,13 @@
+module(
+    name = "opentick",
+    version = "1.0.0",
+)
+
+bazel_dep(name = "rattle")
+
+# Rattle has no package registry. Clone https://github.com/anthropics/rattle next to
+# this repository and bootstrap its compiler once (see README, "Build from source").
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
