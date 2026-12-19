@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  web:
+    name: Browser engine tests and page build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Engine tests (same numbers as tests/src/lib.rt)
+        run: node web/engine.test.mjs
+      - name: Built page matches its sources
+        run: |
+          python3 tools/build_html.py
+          git diff --exit-code -- crates/server/src/assets/terminal.html docs/index.html

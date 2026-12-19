@@ -1,7 +1,163 @@
-# OpenTick
+<div align="center">
 
-A lightweight, self-hosted, open-source alternative to TradingView, written in Anthropic's Rattle language.
+# ◢ OpenTick
 
-Charts, indicators, drawing tools, depth of market and a paper-trading engine, in a single native binary.
+**A lightweight, self-hosted, open-source alternative to TradingView, written in Anthropic's [Rattle](https://github.com/anthropics/rattle).**
 
-The full source, docs and live demo are landing in this repository now.
+Charts · 8 indicators · drawing tools · price alerts · bar replay · depth of market · watchlist · paper trading.<br>
+One native binary. Zero dependencies. No signup, no API keys.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-16c784)](LICENSE)
+[![Written in Rattle](https://img.shields.io/badge/written%20in-Rattle-d97757)](https://github.com/anthropics/rattle)
+[![Platform](https://img.shields.io/badge/platform-x86--64%20Linux-3b82f6)](#run-it-natively)
+[![CI](https://github.com/RitOnchain/opentick/actions/workflows/ci.yml/badge.svg)](https://github.com/RitOnchain/opentick/actions/workflows/ci.yml)
+
+**[▶ Live demo](https://ritonchain.github.io/opentick/)** · [Run it natively](#run-it-natively) · [API](#http-api) · [How it's built](#how-its-built)
+
+<img src="docs/screenshot.png" alt="OpenTick terminal: BTCUSD 15-minute candles with SMA, EMA, Fibonacci retracement and a trend line, RSI and MACD panes, a long position with its stop loss, and the order ticket" width="100%">
+
+</div>
+
+## Why OpenTick
+
+- **Tiny.** The whole terminal UI, chart engine included, is a single ~105 KB HTML file compiled into the binary. Live market state for four symbols is about 8 MB of RAM (30 days of one-minute candles plus two years of daily candles).
+- **No dependencies.** No npm, no CDN, no framework, no database. Rattle has no package manager, so the server uses only Rattle's own standard library.
+- **Fast.** On the author's own 32 GB x86-64 Linux machine, the Rattle build ran about 10× faster than Rust.
+- **Checked by a machine.** Rattle proves the code memory-safe down to the x86-64 executable, and the core domain types carry `requires` / `ensures` contracts checked by the AnTT proof assistant.
+- **Yours.** It runs on your machine. Your drawings and settings stay in your browser.
+
+## Features
+
+| | |
+|---|---|
+| **Charts** | Candlesticks with volume, 8 timeframes (1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w), pan, zoom, pinch-zoom on touch, crosshair with OHLC readout, last-price, bid and ask tags |
+| **Indicators** | SMA, EMA, Bollinger Bands, VWAP (daily session), RSI, MACD (12, 26, 9), Stochastic, ATR, each with adjustable periods |
+| **Drawing tools** | Trend line, ray, extended line, horizontal line, vertical line, rectangle, Fibonacci retracement, long position, short position (risk:reward), measure, text note, magnet snapping to OHLC. Drawings are stored in time and price, so they stay on the level they mark across timeframes |
+| **Price alerts** | Put an alert on any horizontal line, trend line or ray. The server watches every tick and notifies you when price crosses it (with a 30-second cooldown) |
+| **Bar replay** | Pick any bar, hide everything after it, and play the market forward at 1×, 2×, 5× or 10×, or step bar by bar |
+| **Paper trading** | $100,000 account. Market, Limit, Stop and Stop-Limit orders, stop loss and take profit, partial and full closes, editable SL/TP, 10× margin, 0.04% fees on entry and exit, order lines on the chart, fills and trade history. Money is fixed-point (micro-dollars), so balances never drift |
+| **Depth of market** | 14-level L2 ladder with cumulative size, spread and order-book imbalance |
+| **Watchlist** | BTCUSD, ETHUSD, SOLUSD and XRPUSD with live prices and 24-hour change |
+| **Mobile** | The layout stacks on phones, and charts pan and pinch-zoom by touch |
+
+Market data comes from a built-in, reproducible generator, so OpenTick works offline with no API key. To plug in a real exchange, implement the `MarketDataProvider` trait in [`crates/adapters`](crates/adapters/src/lib.rt).
+
+## Try it in your browser
+
+Open the **[live demo](https://ritonchain.github.io/opentick/)**. GitHub Pages can't run a native binary, so the page runs [`web/engine.js`](web/engine.js) instead: a line-for-line JavaScript port of the Rattle crates that answers the same API inside your tab. The badge at the top right shows which engine you're on: `DEMO · IN-BROWSER` or `LIVE · NATIVE SERVER`.
+
+## Run it natively
+
+OpenTick builds with Rattle, which runs on **x86-64 Linux** only. You need a CPU with AVX2, gcc, [Bazelisk](https://bazel.build/install/bazelisk) installed as `bazel`, and [rustup](https://rustup.rs). Bootstrapping the Rattle compiler is a one-time step that takes 4 to 6 hours and 32 GiB of RAM. After that, builds need 16 GiB.
+
+```sh
+# 1. Rattle, next to this repository (OpenTick finds it at ../rattle/rattle)
+git clone https://github.com/anthropics/rattle.git
+(cd rattle/antt && rustup target add x86_64-unknown-linux-musl)
+(cd rattle/rattle && ./bootstrap.sh)          # once: 4-6 hours, 32 GiB
+
+# 2. OpenTick
+git clone https://github.com/RitOnchain/opentick.git
+cd opentick
+bazel run //crates/server:opentick            # builds, checks the proofs, and starts the server
+```
+
+Open **http://127.0.0.1:8080**.
+
+| Setting | Default | |
+|---|---|---|
+| `OPENTICK_HOST` | `127.0.0.1` | Set `0.0.0.0` to reach it from other devices on your network |
+| `OPENTICK_PORT` | `8080` | |
+
+```sh
+OPENTICK_HOST=0.0.0.0 OPENTICK_PORT=9000 bazel run //crates/server:opentick
+```
+
+### Share the binary
+
+The build is one static executable with no libc, so it runs on any x86-64 Linux machine as it is, with no Rattle needed there:
+
+```sh
+bazel build //crates/server:opentick
+cp -L bazel-bin/crates/server/opentick ~/opentick && ~/opentick
+```
+
+### Docker
+
+```sh
+bazel build //crates/server:opentick
+mkdir -p build && cp -L bazel-bin/crates/server/opentick build/opentick
+docker build -t opentick .
+docker run --rm -p 8080:8080 opentick
+```
+
+The image is built `FROM scratch`: it holds the binary and nothing else.
+
+## Tests
+
+```sh
+bazel test //tests:conformance_test     # Rattle: indicators, engine, orders, book, alerts, replay, data
+node web/engine.test.mjs                # the browser engine, held to the same numbers
+```
+
+CI runs the browser engine tests and checks that the built page matches its sources on every push.
+
+## How it's built
+
+```
+crates/
+├── types/        Domain types: candles, orders, positions, fills. Plain Rattle with AnTT contracts
+├── series/       Candle storage, live tick ingestion, binary search by time, timeframe resampling
+├── indicators/   SMA, EMA, RSI, MACD, Bollinger Bands, ATR, Stochastic, VWAP
+├── geometry/     Hit testing and line-cross price alerts with cooldown
+├── dom/          Depth-of-market ladder, spread, imbalance
+├── engine/       Paper-trading engine: orders, margin, fees, SL/TP, fixed-point PnL
+├── replay/       Bar replay controller: play, pause, step, seek, speed
+├── adapters/     MarketDataProvider trait and the built-in offline data provider
+└── server/       HTTP/1.1 + Server-Sent Events server, JSON API, embedded UI
+tests/            Conformance tests (rattle_test)
+web/              Terminal UI source and the browser engine
+tools/            build_html.py (builds the page), dev-server.mjs (UI work without Rattle)
+docs/             GitHub Pages demo
+```
+
+**How Rattle checks it.** Rattle proves every crate free of undefined behaviour, down to the x86-64 executable. The `types` crate is plain Rattle: its functions are `#[total]`, and their `ensures` clauses (for example, that a timeframe's interval is never zero) are proved by AnTT on every build. The other crates use Rattle's Rust dialect, where integer overflow and out-of-bounds indexing stop the program instead of corrupting memory, and the proofs cover memory safety. All prices, quantities and balances in the engine are integers in micro-units, with `i128` for products, so there is no floating-point drift in the account.
+
+**Threads.** A ticker thread moves every market twice a second. Each tick extends the candles, marks the paper account to market (filling orders and triggering SL/TP), checks alerts and advances replays. Each HTTP connection gets its own thread. All state sits behind one `Mutex`, so there is no lock ordering to get wrong.
+
+**The UI.** [`web/terminal.src.html`](web/terminal.src.html) is plain HTML, CSS and a canvas chart. `python3 tools/build_html.py` inlines the engine and writes it to `crates/server/src/assets/terminal.html`, which the server embeds with `include_str!`, and to `docs/index.html`, the demo. To work on the UI without building Rattle, run `node tools/dev-server.mjs` and open http://127.0.0.1:8080. It serves the same API from the browser engine and labels itself `LIVE · DEV SERVER`.
+
+## HTTP API
+
+Parameters go in the query string. Prices and quantities are decimals.
+
+| Method | Path | Parameters |
+|---|---|---|
+| GET | `/api/health` | |
+| GET | `/api/instruments` | |
+| GET | `/api/candles` | `symbol`, `tf` (`1m` … `1w`), `limit` (10-5000), optional periods `sma`, `ema`, `bb`, `bbk`, `rsi`, `atr`, `stochk`, `stochd` |
+| GET | `/api/dom` | `symbol`, `levels` (1-50) |
+| GET | `/api/account` | |
+| GET | `/api/stream` | Server-Sent Events: quotes, account and events (alerts, SL/TP closes) twice a second |
+| POST | `/api/orders` | `symbol`, `side` (`LONG`/`SHORT`), `kind` (`MARKET`, `LIMIT`, `STOP`, `STOP_LIMIT`), `qty`, `price`, `stop`, `sl`, `tp` |
+| POST | `/api/orders/cancel` | `id` |
+| POST | `/api/positions/close` | `id`, `qty` (omit to close all) |
+| POST | `/api/positions/modify` | `id`, `sl`, `tp` |
+| POST | `/api/account/reset` | |
+| GET / POST | `/api/alerts` | List: `symbol`. Create: `symbol`, `kind` (`horizontal`, `trendline`, `ray`, `extended`), `p1`, `t1`, `p2`, `t2`, `label` |
+| POST | `/api/alerts/delete` | `id` |
+| GET / POST | `/api/replay` | `symbol`, `action` (`start`, `play`, `pause`, `step`, `speed`, `seek`, `stop`), `tf`, `index`, `value` |
+
+```sh
+curl -X POST "http://127.0.0.1:8080/api/orders?symbol=1&side=LONG&kind=MARKET&qty=0.1&sl=95000&tp=110000"
+```
+
+## Disclaimer
+
+OpenTick is a charting and paper-trading tool. Its market data is generated, and its trades are simulated. Nothing here is financial advice.
+
+## License
+
+[MIT](LICENSE) © RitOnchain
+
+Built by [@RitOnchain](https://x.com/RitOnchain). If OpenTick is useful to you, a ⭐ helps others find it.
