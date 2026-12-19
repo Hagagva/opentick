@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="description" content="OpenTick: an open-source, self-hosted charting and paper-trading terminal written in Anthropic's Rattle." />
+<meta name="description" content="OpenTick: an open-source, self-hosted charting and paper-trading terminal written in Anthropic's Rattle. Built by @RitOnchain." />
+<meta name="author" content="RitOnchain" />
+<meta name="twitter:creator" content="@RitOnchain" />
 <title>OpenTick</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%224%22 fill=%22%2316c784%22/%3E%3Cpath d=%22M3 12L13 4v8z%22 fill=%22%2304140d%22/%3E%3C/svg%3E" />
 <style>
@@ -134,6 +136,20 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
 .toast.err{border-left-color:var(--down)}.toast.warn{border-left-color:var(--orange)}
 .toast b{display:block;margin-bottom:2px}
 @keyframes tin{from{opacity:0;transform:translateY(-6px)}}
+.follow{display:flex;align-items:center;gap:7px;padding:3px 10px 3px 3px;border-radius:999px;background:#fff;color:#0c0e13;font-weight:700;white-space:nowrap;text-decoration:none;flex:none}
+.follow:hover{background:#e6e9ef}
+.pfp{display:block;flex:none;width:24px;height:24px;border-radius:50%;background:url(data:image/webp;base64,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) center/cover}
+.pfp-lg{width:44px;height:44px}
+.follow svg{width:12px;height:12px;fill:currentColor}
+.credit{display:flex;align-items:center;gap:6px;color:var(--muted);text-decoration:none;font-family:Inter,system-ui,sans-serif;white-space:nowrap}
+.credit:hover{color:#fff}
+.credit .pfp{width:18px;height:18px}
+.maker{position:absolute;left:12px;bottom:34px;z-index:7;display:none;align-items:center;gap:12px;background:var(--panel2);border:1px solid var(--border);border-radius:12px;padding:10px 12px;box-shadow:0 12px 30px #000b;max-width:calc(100% - 24px)}
+.maker.open{display:flex}
+.maker b{color:#fff;display:block;font-size:13px}
+.maker .muted{font-size:11.5px}
+.maker .follow{padding:6px 12px}
+.maker .x{color:var(--muted);font-size:15px;padding:2px 4px;align-self:flex-start}
 .gh{color:var(--muted);display:flex;align-items:center}
 .gh:hover{color:#fff}
 .gh svg{width:17px;height:17px;fill:currentColor}
@@ -164,6 +180,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
   </div>
   <button class="hbtn" id="replayBtn" title="Bar replay">⟲ Replay</button>
   <div class="spacer"></div>
+  <a class="follow" href="https://x.com/intent/follow?screen_name=RitOnchain" target="_blank" rel="noopener" title="OpenTick is built by @RitOnchain. Follow on X for more open-source tools like this"><i class="pfp"></i>Follow @RitOnchain <svg viewBox="0 0 24 24"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a>
   <span class="mode" id="mode">CONNECTING</span>
   <span class="eq" id="hdrEq">Equity —</span>
   <a class="gh" href="https://github.com/RitOnchain/opentick" target="_blank" rel="noopener" title="Source on GitHub"><svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
@@ -174,6 +191,8 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
     <canvas id="chart"></canvas>
     <div class="float-tools" id="floatTools"></div>
     <div class="hint" id="hint"></div>
+    <div class="maker" id="maker"><i class="pfp pfp-lg" role="img" aria-label="RitOnchain"></i><div><b>OpenTick is built by @RitOnchain</b><span class="muted">Open source, written in Anthropic's Rattle. Follow for more tools like this.</span></div>
+      <a class="follow" href="https://x.com/intent/follow?screen_name=RitOnchain" target="_blank" rel="noopener">Follow <svg viewBox="0 0 24 24"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a><button class="x" id="makerX" title="Close">✕</button></div>
     <div class="replay-bar" id="replayBar">
       <span class="muted" id="rpLabel" style="margin-right:6px">Replay</span>
       <button id="rpPlay" title="Play / pause">▶</button>
@@ -235,6 +254,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
     <div class="acct">
       <span><b>Balance</b><span id="aBal">—</span></span><span><b>Equity</b><span id="aEq">—</span></span><span><b>Margin</b><span id="aMar">—</span></span><span><b>Free</b><span id="aFree">—</span></span><span><b>Unrealized</b><span id="aUn">—</span></span><span><b>Realized</b><span id="aRe">—</span></span>
       <button class="act" id="resetAcct" title="Back to $100,000">Reset</button>
+      <a class="credit" href="https://x.com/intent/follow?screen_name=RitOnchain" target="_blank" rel="noopener" title="Follow the creator on X"><i class="pfp"></i>Built by @RitOnchain</a>
     </div>
   </div>
   <div class="pane on" id="bPos"></div><div class="pane" id="bOrd"></div><div class="pane" id="bHist"></div><div class="pane" id="bFills"></div><div class="pane" id="bAlerts"></div>
@@ -969,6 +989,9 @@ setInterval(() => { if ($('domPane').classList.contains('on')) loadDom(); }, 100
 setInterval(() => { loadAccount(); if ($('watch').classList.contains('on')) renderWatch(); }, 2000);
 setInterval(() => { if (S.replay.state !== 'off') loadReplay(); }, 1000);
 
+if (!store.get('makerSeen', false)) { $('maker').classList.add('open'); }
+const hideMaker = () => { $('maker').classList.remove('open'); store.set('makerSeen', true); };
+$('makerX').onclick = hideMaker; $('maker').querySelector('a').addEventListener('click', hideMaker);
 syncHeader(); renderQuotes(); renderTicket(); renderWatch(); resize();
 await Promise.all([loadCandles(), loadAccount(), loadAlerts(), loadReplay(), loadDom()]);
 })();

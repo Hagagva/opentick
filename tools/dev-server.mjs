@@ -56,4 +56,4 @@ http.createServer(async (req, res) => {
   } catch (e) {
     res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: e.message }));
   }
-}).listen(port, '127.0.0.1', () => console.log(`OpenTick dev server (UI work only) on http://127.0.0.1:${port}`));
+}).listen(port, '127.0.0.1', () => console.log(`OpenTick dev server (UI work only) on http://127.0.0.1:${port}\nBuilt by @RitOnchain: ${'https://x.com/intent/follow?screen_name=RitOnchain'}`));

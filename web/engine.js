@@ -1,5 +1,7 @@
 /*
- * OpenTick browser engine: a JavaScript port of the Rattle crates (series, indicators,
+ * OpenTick, built by @RitOnchain (https://x.com/RitOnchain).
+ *
+ * The browser engine: a JavaScript port of the Rattle crates (series, indicators,
  * geometry, dom, engine, replay, adapters) and of the server's API. The terminal uses it
  * when no OpenTick server is reachable, which is how the GitHub Pages demo runs.
  * Money math uses BigInt where the Rattle engine uses i128, so balances match to the cent.

@@ -4,23 +4,37 @@
 
 **A lightweight, self-hosted, open-source alternative to TradingView, written in Anthropic's [Rattle](https://github.com/anthropics/rattle).**
 
-Charts · 8 indicators · drawing tools · price alerts · bar replay · depth of market · watchlist · paper trading.<br>
-One native binary. Zero dependencies. No signup, no API keys.
+The whole terminal UI is **110 KB**, 30 days of live data for 4 markets takes **about 8 MB of RAM**, and it has **0 dependencies**.<br>
+8 timeframes · 8 indicators · 11 drawing tools · price alerts · bar replay · depth of market · paper trading.<br>
+One native binary. No signup, no API keys.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-16c784)](LICENSE)
 [![Written in Rattle](https://img.shields.io/badge/written%20in-Rattle-d97757)](https://github.com/anthropics/rattle)
 [![Platform](https://img.shields.io/badge/platform-x86--64%20Linux-3b82f6)](#run-it-natively)
 [![CI](https://github.com/RitOnchain/opentick/actions/workflows/ci.yml/badge.svg)](https://github.com/RitOnchain/opentick/actions/workflows/ci.yml)
+[![Follow @RitOnchain on X](https://img.shields.io/badge/Follow-%40RitOnchain-000000?logo=x&logoColor=white)](https://x.com/intent/follow?screen_name=RitOnchain)
 
-**[▶ Live demo](https://ritonchain.github.io/opentick/)** · [Run it natively](#run-it-natively) · [API](#http-api) · [How it's built](#how-its-built)
+**[▶ Live demo](https://ritonchain.github.io/opentick/)** · [Run it natively](#run-it-natively) · [API](#http-api) · [How it's built](#how-its-built) · **[Follow the creator](https://x.com/intent/follow?screen_name=RitOnchain)**
 
 <img src="docs/screenshot.png" alt="OpenTick terminal: BTCUSD 15-minute candles with SMA, EMA, Fibonacci retracement and a trend line, RSI and MACD panes, a long position with its stop loss, and the order ticket" width="100%">
 
 </div>
 
+## OpenTick in numbers
+
+| | |
+|---|---|
+| Terminal UI, chart engine included | **110 KB**, one HTML file compiled into the binary |
+| Market data in memory | **about 8 MB** for 4 markets: 30 days of 1-minute candles plus 2 years of daily |
+| Runtime dependencies | **0**: no npm, no CDN, no framework, no database |
+| Install steps for users of the binary | **1**: copy one file and run it |
+| Docker image | **`FROM scratch`**: the binary and nothing else |
+| Rattle source | **about 2,900 lines** in 9 crates |
+| Live demo | runs in your browser tab with **no server at all** |
+
 ## Why OpenTick
 
-- **Tiny.** The whole terminal UI, chart engine included, is a single ~105 KB HTML file compiled into the binary. Live market state for four symbols is about 8 MB of RAM (30 days of one-minute candles plus two years of daily candles).
+- **Tiny.** The whole terminal UI, chart engine included, is a single ~110 KB HTML file compiled into the binary. Live market state for four symbols is about 8 MB of RAM (30 days of one-minute candles plus two years of daily candles).
 - **No dependencies.** No npm, no CDN, no framework, no database. Rattle has no package manager, so the server uses only Rattle's own standard library.
 - **Fast.** On the author's own 32 GB x86-64 Linux machine, the Rattle build ran about 10× faster than Rust.
 - **Checked by a machine.** Rattle proves the code memory-safe down to the x86-64 executable, and the core domain types carry `requires` / `ensures` contracts checked by the AnTT proof assistant.
@@ -156,8 +170,18 @@ curl -X POST "http://127.0.0.1:8080/api/orders?symbol=1&side=LONG&kind=MARKET&qt
 
 OpenTick is a charting and paper-trading tool. Its market data is generated, and its trades are simulated. Nothing here is financial advice.
 
+## Creator
+
+<a href="https://x.com/intent/follow?screen_name=RitOnchain"><img src="docs/creator.png" width="88" align="left" alt="RitOnchain" style="border-radius:50%;margin-right:16px"></a>
+
+OpenTick is built by **[@RitOnchain](https://x.com/RitOnchain)**: open-source AI and trading tools, written up so anyone can follow along.
+
+**[Follow @RitOnchain on X →](https://x.com/intent/follow?screen_name=RitOnchain)**
+
+If OpenTick is useful to you, a ⭐ on this repo helps others find it.
+
+<br clear="left">
+
 ## License
 
 [MIT](LICENSE) © RitOnchain
-
-Built by [@RitOnchain](https://x.com/RitOnchain). If OpenTick is useful to you, a ⭐ helps others find it.

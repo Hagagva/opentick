@@ -1,4 +1,5 @@
 //! OpenTick server: serves the terminal UI and its JSON API from one process.
+//! Built by @RitOnchain (https://x.com/RitOnchain).
 //!
 //! A ticker thread moves every market twice a second: it extends the candles, marks the
 //! paper account to market (filling orders and triggering stop losses and take profits),
@@ -728,6 +729,7 @@ fn main() {
         }
     };
     println!("OpenTick is running: open http://{} in your browser", addr);
+    println!("Built by @RitOnchain. Follow for more open-source tools: https://x.com/intent/follow?screen_name=RitOnchain");
 
     for conn in listener.incoming() {
         if let Ok(stream) = conn {
