@@ -18,7 +18,7 @@ One native binary. No signup, no API keys.
 
 <img src="docs/screenshot.png" alt="OpenTick terminal: BTCUSD 15-minute candles with SMA, EMA, Fibonacci retracement and a trend line, RSI and MACD panes, a long position with its stop loss, and the order ticket" width="100%">
 
-<br/><a href="https://quants.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/quants-explore-dark.png"><img alt="AI Trader Library, supported by quants.md. Explore now" src="assets/sponsors/quants-explore-light.png" width="100%"></picture></a>
+<br/><a href="https://quants.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/quants-explore-dark.png"><img alt="AI Trader Library, supported by quants.md. Explore now" src="assets/quants-explore-light.png" width="100%"></picture></a>
 
 </div>
 
