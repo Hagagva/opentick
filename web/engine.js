@@ -564,21 +564,30 @@
       return this.replayJson(m);
     }
     pushEvent(e) { this.events.push({ seq: this.seq++, ...e }); if (this.events.length > 200) this.events.shift(); }
+    // The next price and the volume traded since the last tick. Simulated here.
+    nextPrice(m) {
+      const id = m.inst.id, prev = m.last;
+      const step = (this.rng() - 0.5) * 2 * prev * MVOL[id] * 0.1;
+      return { price: prev + step > prev * 0.5 ? prev + step : prev, vol: VSCALE[id] * 0.02 * (0.2 + this.rng() * 1.8) };
+    }
+    // Adds a tick to the market's candles.
+    ingest(m, tSec, price, vol) {
+      ingestTick(m.minutes, 60, tSec, price, vol);
+      if (m.minutes.length > HISTORY_MINUTES + 1440) {
+        const boundary = (Math.floor(m.minutes[0].t / 86400) + 1) * 86400;
+        let cut = 0; while (cut < m.minutes.length && m.minutes[cut].t < boundary) cut++;
+        if (cut > 0 && cut < m.minutes.length) { m.dailyOld.push(...resample(m.minutes.slice(0, cut), 86400)); m.minutes = m.minutes.slice(cut); }
+      }
+    }
     tick(tMs) {
       const tSec = Math.floor(tMs / 1000);
       const newEvents = [];
       for (const m of this.markets) {
-        const id = m.inst.id, prev = m.last;
-        const step = (this.rng() - 0.5) * 2 * prev * MVOL[id] * 0.1;
-        const price = prev + step > prev * 0.5 ? prev + step : prev;
-        const vol = VSCALE[id] * 0.02 * (0.2 + this.rng() * 1.8);
-        ingestTick(m.minutes, 60, tSec, price, vol);
-        m.last = price;
-        if (m.minutes.length > HISTORY_MINUTES + 1440) {
-          const boundary = (Math.floor(m.minutes[0].t / 86400) + 1) * 86400;
-          let cut = 0; while (cut < m.minutes.length && m.minutes[cut].t < boundary) cut++;
-          if (cut > 0 && cut < m.minutes.length) { m.dailyOld.push(...resample(m.minutes.slice(0, cut), 86400)); m.minutes = m.minutes.slice(cut); }
-        }
+        // prev is the price at the last tick: a live stream can move m.last in between
+        const id = m.inst.id, prev = m.tickPrice ?? m.last;
+        const { price, vol } = this.nextPrice(m);
+        this.ingest(m, tSec, price, vol);
+        m.last = price; m.tickPrice = price;
         for (const c of this.engine.mark(id, toMicro(price), tMs)) {
           const e = { type: 'close', position: { ...c, qty: fromMicro(c.qty), entry: fromMicro(c.entry), exit: fromMicro(c.exit), pnl: fromMicro(c.pnl), fee: fromMicro(c.fee) } };
           this.pushEvent(e); newEvents.push(e);
@@ -597,6 +606,166 @@
       for (const l of this.listeners) l(payload);
     }
     subscribe(cb) { this.listeners.push(cb); return () => { this.listeners = this.listeners.filter((x) => x !== cb); }; }
+  }
+
+
+  // ---------- the live backend: real crypto prices from Binance's free public API ----------
+  // Binance's market-data hosts need no API key and allow requests from browsers, so each
+  // visitor's tab fetches candles and the order book and streams trades on its own. The
+  // engine, alerts, replay and paper account work exactly as in LocalBackend; only where
+  // the prices come from changes. If Binance can't be reached, connect() falls back to
+  // the simulated LocalBackend.
+  const BINANCE_REST = 'https://data-api.binance.vision';
+  const BINANCE_WS = 'wss://data-stream.binance.vision/stream?streams=';
+  const LIVE_PAIRS = { 1: 'BTCUSDT', 2: 'ETHUSDT', 3: 'SOLUSDT', 4: 'XRPUSDT' };
+  const LIVE_TICKS = { 1: 0.01, 2: 0.01, 3: 0.01, 4: 0.0001 };
+  const KLINE_LIMIT = 1000;
+  const REFRESH_MS = 60000;
+
+  // Adds a tick to candles that may not start on epoch-aligned buckets (Binance weeks start on Monday).
+  function ingestAligned(bars, step, tSec, price, vol) {
+    const n = bars.length;
+    if (!n) return;
+    const last = bars[n - 1];
+    if (tSec < last.t) return;
+    if (tSec < last.t + step) {
+      if (price > last.h) last.h = price;
+      if (price < last.l) last.l = price;
+      last.c = price; last.v += vol;
+      return;
+    }
+    const t = last.t + Math.floor((tSec - last.t) / step) * step, o = last.c;
+    bars.push({ t, o, h: Math.max(o, price), l: Math.min(o, price), c: price, v: vol });
+  }
+
+  class LiveBackend extends LocalBackend {
+    constructor(opts = {}) {
+      super({ ...opts, autoTick: false, minutes: 1440 });
+      this.source = 'binance';
+      this.fetchImpl = opts.fetch || ((...a) => fetch(...a));
+      this.WS = opts.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
+      this.cache = new Map(); this.inflight = new Map();
+      this.book = {}; this.change = {}; this.vol = {}; this.lastTrade = {}; this.bookCache = {};
+      for (const m of this.markets) {
+        const id = m.inst.id;
+        m.inst = { ...m.inst, symbol: LIVE_PAIRS[id], quote: 'USDT', tick: LIVE_TICKS[id] };
+        m.pair = LIVE_PAIRS[id];
+        this.vol[id] = 0;
+      }
+    }
+    static async create(opts = {}) {
+      const be = new LiveBackend(opts);
+      await be.start(opts.timeoutMs || 8000);
+      return be;
+    }
+    async getJson(path, timeoutMs = 8000) {
+      const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+      try {
+        const res = await this.fetchImpl(BINANCE_REST + path, ctl ? { signal: ctl.signal } : undefined);
+        if (!res.ok) throw new Error(`Binance HTTP ${res.status}`);
+        return await res.json();
+      } finally { if (timer) clearTimeout(timer); }
+    }
+    async start(timeoutMs) {
+      // One-minute candles for every symbol; if this fails the caller falls back to simulated data.
+      await Promise.all(this.markets.map((m) => this.ensure(m, '1m', true, timeoutMs)));
+      for (const m of this.markets) {
+        const bars = this.cache.get(`${m.inst.id}|1m`).bars;
+        if (!bars.length) throw new Error('Binance returned no candles');
+        m.last = bars[bars.length - 1].c; m.tickPrice = m.last;
+        this.engine.setLastPrice(m.inst.id, toMicro(m.last));
+      }
+      try {
+        const syms = encodeURIComponent(JSON.stringify(this.markets.map((m) => m.pair)));
+        const [stats, books] = await Promise.all([this.getJson(`/api/v3/ticker/24hr?symbols=${syms}`), this.getJson(`/api/v3/ticker/bookTicker?symbols=${syms}`)]);
+        for (const m of this.markets) {
+          const st = stats.find((x) => x.symbol === m.pair); if (st) this.change[m.inst.id] = +st.priceChangePercent;
+          const bk = books.find((x) => x.symbol === m.pair); if (bk) this.book[m.inst.id] = { bid: +bk.bidPrice, ask: +bk.askPrice };
+        }
+      } catch (_) { /* 24h change and best bid/ask arrive with the stream too */ }
+      this.openStream();
+      this.timer = setInterval(() => this.tick(Date.now()), 500);
+    }
+    // Fetches (or refreshes after a minute) Binance candles for one symbol and timeframe.
+    ensure(m, tf, force = false, timeoutMs = 8000) {
+      const key = `${m.inst.id}|${tf}`, have = this.cache.get(key);
+      if (have && !force && Date.now() - have.at < REFRESH_MS) return Promise.resolve();
+      if (this.inflight.has(key)) return have && !force ? Promise.resolve() : this.inflight.get(key);
+      const p = this.getJson(`/api/v3/klines?symbol=${m.pair}&interval=${tf}&limit=${KLINE_LIMIT}`, timeoutMs)
+        .then((rows) => {
+          const bars = rows.map((k) => ({ t: Math.floor(k[0] / 1000), o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
+          this.cache.set(key, { bars, at: Date.now() });
+        })
+        .catch((e) => { if (!have) throw e; have.at = Date.now() - REFRESH_MS / 2; })
+        .finally(() => this.inflight.delete(key));
+      this.inflight.set(key, p);
+      return have && !force ? Promise.resolve() : p;
+    }
+    barsFor(m, tf, cutoff) {
+      const c = this.cache.get(`${m.inst.id}|${tf}`);
+      const bars = c ? c.bars : [];
+      return (cutoff == null ? bars : bars.filter((b) => b.t <= cutoff)).map((b) => ({ ...b }));
+    }
+    quote(m) { return this.book[m.inst.id] || { bid: m.last, ask: m.last }; }
+    change24h(m) { return this.change[m.inst.id] || 0; }
+    async candles(q) {
+      const m = this.market(q.symbol);
+      const tf = TF_SECS[q.tf] ? q.tf : '1m';
+      await this.ensure(m, tf);
+      if (m.replay.state !== 'off') await this.ensure(m, m.replay.tf);
+      return super.candles({ ...q, tf, limit: Math.min(q.limit || 500, KLINE_LIMIT) });
+    }
+    async dom(sym, levels = 12) {
+      const m = this.market(sym), want = Math.min(50, Math.max(1, levels));
+      const limit = [5, 10, 20, 50].find((x) => x >= want) || 50;
+      try {
+        const d = await this.getJson(`/api/v3/depth?symbol=${m.pair}&limit=${limit}`);
+        const side = (rows) => { let c = 0; return rows.slice(0, want).map(([p, s]) => { c += +s; return { p: +p, s: +s, c }; }); };
+        const bids = side(d.bids), asks = side(d.asks);
+        const cb = bids.length ? bids[bids.length - 1].c : 0, ca = asks.length ? asks[asks.length - 1].c : 0;
+        this.bookCache[sym] = { bids, asks, spread: bids.length && asks.length ? asks[0].p - bids[0].p : 0, imbalance: cb + ca > 0 ? (cb - ca) / (cb + ca) : 0 };
+      } catch (_) { /* keep showing the last book we had */ }
+      return this.bookCache[sym] || super.dom(sym, levels);
+    }
+    async replayAction(q) {
+      const m = this.market(q.symbol);
+      if (q.action === 'start') await this.ensure(m, TF_SECS[q.tf] ? q.tf : '1m');
+      return super.replayAction(q);
+    }
+    openStream() {
+      if (!this.WS || this.closed) return;
+      const streams = this.markets.map((m) => { const s = m.pair.toLowerCase(); return `${s}@aggTrade/${s}@bookTicker/${s}@miniTicker`; }).join('/');
+      const ws = new this.WS(BINANCE_WS + streams);
+      this.ws = ws;
+      ws.onmessage = (ev) => {
+        let msg; try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        const d = msg && msg.data; if (!d || !d.s) return;
+        const m = this.markets.find((x) => x.pair === d.s); if (!m) return;
+        const id = m.inst.id;
+        if (d.e === 'aggTrade') { m.last = +d.p; this.vol[id] += +d.q; this.lastTrade[id] = Date.now(); }
+        else if (d.e === '24hrMiniTicker') { const o = +d.o; if (o > 0) this.change[id] = ((+d.c - o) / o) * 100; if (!this.lastTrade[id]) m.last = +d.c; }
+        else if (d.b !== undefined && d.a !== undefined) this.book[id] = { bid: +d.b, ask: +d.a };
+      };
+      ws.onclose = () => { if (!this.closed) this.reconnect = setTimeout(() => this.openStream(), 3000); };
+      ws.onerror = () => { try { ws.close(); } catch (_) { /* closing anyway */ } };
+    }
+    nextPrice(m) {
+      const id = m.inst.id, vol = this.vol[id];
+      this.vol[id] = 0;
+      return { price: m.last, vol };
+    }
+    ingest(m, tSec, price, vol) {
+      for (const tf of Object.keys(TF_SECS)) {
+        const c = this.cache.get(`${m.inst.id}|${tf}`);
+        if (c) ingestAligned(c.bars, TF_SECS[tf], tSec, price, vol);
+      }
+    }
+    close() {
+      this.closed = true;
+      clearInterval(this.timer); clearTimeout(this.reconnect);
+      if (this.ws) try { this.ws.close(); } catch (_) { /* already closed */ }
+    }
   }
 
   // ---------- the remote backend: talks to the native OpenTick server ----------
@@ -647,13 +816,16 @@
         }
       } catch (_) { /* no server: fall through to the in-browser engine */ }
     }
+    if (!(typeof window !== 'undefined' && /[?&]data=simulated\b/.test(location.search))) {
+      try { return await LiveBackend.create(); } catch (_) { /* Binance unreachable: use simulated data */ }
+    }
     return new LocalBackend();
   }
 
   const OT = {
     SCALE, TF_SECS, INSTRUMENTS, resample, findBarIndex, ingestTick, sma, ema, rsi, macd, bollinger, atr, stochastic, vwap,
     notional, pnlMicro, feeMicro, toMicro, fromMicro, PaperEngine, EngineError, syntheticBook, linePriceAt, evaluateAlerts,
-    Replay, minuteHistory, dailyHistory, LocalBackend, RemoteBackend, connect,
+    Replay, minuteHistory, dailyHistory, LocalBackend, LiveBackend, ingestAligned, RemoteBackend, connect,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = OT;
   else root.OT = OT;

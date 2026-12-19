@@ -147,4 +147,65 @@ assert.equal(rp.cursor, 100);
 const rc = await be.candles({ symbol: 1, tf: '1h', limit: 500 });
 assert.equal(rc.candles[rc.candles.length - 1].t, rp.time);
 await be.replayAction({ symbol: 1, action: 'stop' });
-console.log(`\n${passed + 1} tests passed`);
+
+// ---------- live backend, against a fake Binance ----------
+{
+  const now = Math.floor(Date.now() / 1000);
+  const IV = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
+  const base = { BTCUSDT: 47000, ETHUSDT: 3000, SOLUSDT: 150, XRPUSDT: 0.5 };
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(url);
+    const u = new URL(url), sym = u.searchParams.get('symbol');
+    const json = (body) => ({ ok: true, status: 200, json: async () => body });
+    if (u.pathname === '/api/v3/klines') {
+      const step = IV[u.searchParams.get('interval')], n = +u.searchParams.get('limit');
+      const end = Math.floor(now / step) * step;
+      return json(Array.from({ length: n }, (_, i) => { const p = base[sym] * (1 + 0.001 * Math.sin(i)); return [(end - (n - 1 - i) * step) * 1000, String(p), String(p * 1.002), String(p * 0.998), String(p * 1.0005), '12.5']; }));
+    }
+    if (u.pathname === '/api/v3/ticker/24hr') return json(Object.keys(base).map((s) => ({ symbol: s, priceChangePercent: '1.25' })));
+    if (u.pathname === '/api/v3/ticker/bookTicker') return json(Object.keys(base).map((s) => ({ symbol: s, bidPrice: String(base[s] - 0.01), askPrice: String(base[s] + 0.01) })));
+    if (u.pathname === '/api/v3/depth') return json({ bids: [['46999.99', '1.5'], ['46999.5', '2']], asks: [['47000.01', '1'], ['47000.5', '3']] });
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  let sock;
+  class FakeWS { constructor(url) { this.url = url; sock = this; } close() { this.closed = true; } }
+  const live = await OT.LiveBackend.create({ fetch: fakeFetch, WebSocket: FakeWS });
+  const inst = await live.instruments();
+  assert.deepEqual(inst.map((i) => i.symbol), ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT']);
+  assert.equal(inst[0].change24h, 1.25);
+  assert.ok(sock.url.includes('btcusdt@aggTrade') && sock.url.includes('xrpusdt@miniTicker'));
+  for (const tf of Object.keys(IV)) {
+    const c = await live.candles({ symbol: 1, tf, limit: 1500 });
+    assert.equal(c.candles.length, 1000, `${tf} candles`);
+    assert.ok(c.sma.length > 0 && c.rsi.length > 0 && c.macd.length > 0, `${tf} indicators`);
+  }
+  // a trade arrives on the stream; the next tick applies it to candles, account and alerts
+  await live.createAlert({ symbol: 1, kind: 'horizontal', p1: 47100, label: 'live test' });
+  const seen = [];
+  live.subscribe((p) => seen.push(p));
+  sock.onmessage({ data: JSON.stringify({ stream: 'btcusdt@aggTrade', data: { e: 'aggTrade', s: 'BTCUSDT', p: '47200', q: '0.5' } }) });
+  sock.onmessage({ data: JSON.stringify({ stream: 'btcusdt@bookTicker', data: { s: 'BTCUSDT', b: '47199.9', a: '47200.1' } }) });
+  live.tick(Date.now());
+  assert.equal(seen[0].quotes[0].last, 47200);
+  assert.equal(seen[0].quotes[0].bid, 47199.9);
+  assert.equal(seen[0].events.filter((e) => e.type === 'alert').length, 1, 'alert fired on the live cross');
+  const c1 = await live.candles({ symbol: 1, tf: '1m', limit: 10 });
+  assert.equal(c1.candles[c1.candles.length - 1].c, 47200);
+  const w = await live.candles({ symbol: 1, tf: '1w', limit: 10 });
+  assert.equal(w.candles[w.candles.length - 1].c, 47200);
+  // paper trading at the live price
+  const r = await live.placeOrder({ symbol: 1, side: 'LONG', kind: 'MARKET', qty: 0.1 });
+  assert.ok(r.filled);
+  assert.equal((await live.account()).positions[0].entry, 47200);
+  const book = await live.dom(1, 12);
+  assert.equal(book.bids[0].p, 46999.99);
+  const rp = await live.replayAction({ symbol: 1, action: 'start', tf: '1h', index: 500 });
+  assert.equal(rp.cursor, 500);
+  await live.replayAction({ symbol: 1, action: 'stop' });
+  live.close();
+  // Binance unreachable: create() fails, so connect() would use simulated data
+  await assert.rejects(OT.LiveBackend.create({ fetch: async () => ({ ok: false, status: 451, json: async () => ({}) }), WebSocket: FakeWS }));
+  console.log('ok   live backend (fake Binance): candles, stream, alerts, orders, depth, replay, fallback');
+}
+console.log(`\n${passed + 2} tests passed`);

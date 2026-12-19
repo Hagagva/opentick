@@ -307,9 +307,12 @@ function toast(title, body, cls = '') {
 
 // ---------- backend ----------
 S.be = await OT.connect();
-$('mode').textContent = S.be.kind === 'server' ? (S.be.server === 'dev' ? 'LIVE · DEV SERVER' : 'LIVE · NATIVE SERVER') : 'DEMO · IN-BROWSER';
-$('mode').classList.toggle('live', S.be.kind === 'server');
-$('mode').title = S.be.kind === 'server' ? 'Connected to the OpenTick binary' : 'No server found: running the built-in engine in this tab';
+const live = S.be.source === 'binance';
+$('mode').textContent = S.be.kind === 'server' ? (S.be.server === 'dev' ? 'LIVE · DEV SERVER' : 'LIVE · NATIVE SERVER') : live ? 'LIVE · BINANCE DATA' : 'DEMO · SIMULATED DATA';
+$('mode').classList.toggle('live', S.be.kind === 'server' || live);
+$('mode').title = S.be.kind === 'server' ? 'Connected to the OpenTick binary'
+  : live ? "Real prices, candles and order book from Binance's free public market data. Trading is paper only."
+  : 'Binance could not be reached, so this tab is showing simulated prices. Trading is paper only.';
 S.instruments = await S.be.instruments();
 if (!S.instruments.some((i) => i.id === S.symbol)) S.symbol = S.instruments[0].id;
 for (const i of S.instruments) S.quotes[i.id] = { last: i.last, bid: i.bid, ask: i.ask, change24h: i.change24h };
@@ -850,6 +853,7 @@ $('rpExit').onclick = () => rp({ action: 'stop' });
 function renderReplay() {
   const on = S.replay.state !== 'off';
   $('replayBar').classList.toggle('open', on); $('replayBtn').classList.toggle('on', on);
+  if (on) $('maker').classList.remove('open'); // the creator card would cover the replay controls
   $('rpPlay').textContent = S.replay.state === 'playing' ? '⏸' : '▶';
   $('rpLabel').textContent = on ? `Replay ${S.replay.tf} · ${tFmt(S.replay.time, S.replay.tf)}` : 'Replay';
   for (const b of $('rpSpeeds').children) b.classList.toggle('on', +b.dataset.s === S.replay.speed);

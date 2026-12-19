@@ -4,7 +4,7 @@
 
 **A lightweight, self-hosted, open-source alternative to TradingView, written in Anthropic's [Rattle](https://github.com/anthropics/rattle).**
 
-The whole terminal UI is **110 KB**, 30 days of live data for 4 markets takes **about 8 MB of RAM**, and it has **0 dependencies**.<br>
+The whole terminal UI is **120 KB**, 30 days of live data for 4 markets takes **about 8 MB of RAM**, and it has **0 dependencies**.<br>
 8 timeframes · 8 indicators · 11 drawing tools · price alerts · bar replay · depth of market · paper trading.<br>
 One native binary. No signup, no API keys.
 
@@ -24,7 +24,7 @@ One native binary. No signup, no API keys.
 
 | | |
 |---|---|
-| Terminal UI, chart engine included | **110 KB**, one HTML file compiled into the binary |
+| Terminal UI, chart engine included | **120 KB**, one HTML file compiled into the binary |
 | Market data in memory | **about 8 MB** for 4 markets: 30 days of 1-minute candles plus 2 years of daily |
 | Runtime dependencies | **0**: no npm, no CDN, no framework, no database |
 | Install steps for users of the binary | **1**: copy one file and run it |
@@ -34,7 +34,7 @@ One native binary. No signup, no API keys.
 
 ## Why OpenTick
 
-- **Tiny.** The whole terminal UI, chart engine included, is a single ~110 KB HTML file compiled into the binary. Live market state for four symbols is about 8 MB of RAM (30 days of one-minute candles plus two years of daily candles).
+- **Tiny.** The whole terminal UI, chart engine included, is a single ~120 KB HTML file compiled into the binary. Live market state for four symbols is about 8 MB of RAM (30 days of one-minute candles plus two years of daily candles).
 - **No dependencies.** No npm, no CDN, no framework, no database. Rattle has no package manager, so the server uses only Rattle's own standard library.
 - **Fast.** On the author's own 32 GB x86-64 Linux machine, the Rattle build ran about 10× faster than Rust.
 - **Checked by a machine.** Rattle proves the code memory-safe down to the x86-64 executable, and the core domain types carry `requires` / `ensures` contracts checked by the AnTT proof assistant.
@@ -54,11 +54,13 @@ One native binary. No signup, no API keys.
 | **Watchlist** | BTCUSD, ETHUSD, SOLUSD and XRPUSD with live prices and 24-hour change |
 | **Mobile** | The layout stacks on phones, and charts pan and pinch-zoom by touch |
 
-Market data comes from a built-in, reproducible generator, so OpenTick works offline with no API key. To plug in a real exchange, implement the `MarketDataProvider` trait in [`crates/adapters`](crates/adapters/src/lib.rt).
+The live demo uses real Binance prices. The native binary uses a built-in, reproducible data generator, so it works offline with no API key. To plug in a real exchange, implement the `MarketDataProvider` trait in [`crates/adapters`](crates/adapters/src/lib.rt).
 
 ## Try it in your browser
 
-Open the **[live demo](https://ritonchain.github.io/opentick/)**. GitHub Pages can't run a native binary, so the page runs [`web/engine.js`](web/engine.js) instead: a line-for-line JavaScript port of the Rattle crates that answers the same API inside your tab. The badge at the top right shows which engine you're on: `DEMO · IN-BROWSER` or `LIVE · NATIVE SERVER`.
+Open the **[live demo](https://ritonchain.github.io/opentick/)**. GitHub Pages can't run a native binary, so the page runs [`web/engine.js`](web/engine.js) instead: a line-for-line JavaScript port of the Rattle crates that answers the same API inside your tab.
+
+The demo shows **real BTC, ETH, SOL and XRP prices** (against USDT): candles, live trades, best bid and ask, and the order book come from Binance's free public market data, which needs no API key. Your browser connects to Binance directly, so the demo has no server and costs nothing to run. Trading is always paper trading. If Binance can't be reached from your network, the demo switches to simulated prices. The badge at the top right always says which you're seeing: `LIVE · BINANCE DATA`, `DEMO · SIMULATED DATA` or `LIVE · NATIVE SERVER`.
 
 ## Run it natively
 
@@ -168,7 +170,7 @@ curl -X POST "http://127.0.0.1:8080/api/orders?symbol=1&side=LONG&kind=MARKET&qt
 
 ## Disclaimer
 
-OpenTick is a charting and paper-trading tool. Its market data is generated, and its trades are simulated. Nothing here is financial advice.
+OpenTick is a charting and paper-trading tool. The live demo shows real market prices from Binance's public data; the native binary's market data is generated. Every trade is simulated. Nothing here is financial advice.
 
 ## Creator
 
