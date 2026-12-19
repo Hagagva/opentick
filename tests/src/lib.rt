@@ -27,7 +27,7 @@ fn ramp(count: u64) -> Vec<Candle> {
     let mut i: u64 = 0;
     while i < count {
         let p = 100.0 + (i as f64) * 0.5;
-        bars.push(Candle { time: 1_700_000_040 + i * 60, open: p, high: p + 1.0, low: p - 1.0, close: p + 0.2, volume: 50.0 });
+        bars.push(Candle { time: 1_700_000_100 + i * 60, open: p, high: p + 1.0, low: p - 1.0, close: p + 0.2, volume: 50.0 });
         i += 1;
     }
     bars

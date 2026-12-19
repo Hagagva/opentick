@@ -237,7 +237,9 @@ fn handle_candles(stream: &mut TcpStream, st: &AppState, query: &str) {
     };
     let m = &st.markets[idx];
     let cutoff = replay_cutoff(m);
-    let bars = bars_for(m, tf, cutoff);
+    // Indicators see the shown bars plus 1,500 earlier ones: enough for EMAs to settle
+    // and for VWAP to start at its session, without scanning all 30 days each refresh.
+    let bars = tail(&bars_for(m, tf, cutoff), limit + 1_500);
     let shown = tail(&bars, limit);
     let from = if shown.len() > 0 { shown[0].time } else { 0 };
 
@@ -578,7 +580,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<AppState>>) {
         return handle_stream(stream, shared);
     }
     if is_get && path == "/api/health" {
-        return http::write_json(&mut stream, "{\"ok\":true,\"name\":\"opentick\"}");
+        return http::write_json(&mut stream, "{\"ok\":true,\"name\":\"opentick\",\"server\":\"native\"}");
     }
 
     let mut guard = shared.lock();
