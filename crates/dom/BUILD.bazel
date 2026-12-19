@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "opentick_dom",
+    deps = [
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)

@@ -1,0 +1,161 @@
+//! Conformance tests: `bazel test //tests:conformance_test`. The same numbers are
+//! checked against the browser engine by `web/engine.test.mjs`.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+#[cfg(test)]
+use opentick_adapters::{MarketDataProvider, SeedProvider};
+#[cfg(test)]
+use opentick_dom::OrderBook;
+#[cfg(test)]
+use opentick_engine::PaperEngine;
+#[cfg(test)]
+use opentick_geometry::{AlertLine, evaluate_line_alerts};
+#[cfg(test)]
+use opentick_indicators::{atr, bollinger_bands, ema, macd, rsi, sma, stochastic, vwap};
+#[cfg(test)]
+use opentick_replay::{ReplayController, ReplayState};
+#[cfg(test)]
+use opentick_series::{CandleSeries, find_bar_index, resample};
+#[cfg(test)]
+use opentick_types::{Candle, OrderKind, PRICE_SCALE, Side, Timeframe};
+
+#[cfg(test)]
+fn ramp(count: u64) -> Vec<Candle> {
+    let mut bars: Vec<Candle> = Vec::new();
+    let mut i: u64 = 0;
+    while i < count {
+        let p = 100.0 + (i as f64) * 0.5;
+        bars.push(Candle { time: 1_700_000_040 + i * 60, open: p, high: p + 1.0, low: p - 1.0, close: p + 0.2, volume: 50.0 });
+        i += 1;
+    }
+    bars
+}
+
+#[test]
+fn indicator_lengths() {
+    let bars = ramp(60);
+    assert_eq!(sma(&bars, 10).len(), 51);
+    assert_eq!(ema(&bars, 10).len(), 51);
+    assert_eq!(rsi(&bars, 14).len(), 46);
+    assert_eq!(atr(&bars, 14).len(), 46);
+    assert_eq!(vwap(&bars, 0).len(), 60);
+    let m = macd(&bars, 12, 26, 9);
+    assert_eq!(m.macd.len(), 35);
+    assert_eq!(m.histogram.len(), 27);
+    assert_eq!(bollinger_bands(&bars, 20, 2.0).upper.len(), 41);
+    let st = stochastic(&bars, 14, 3);
+    assert_eq!(st.k.len(), 47);
+    assert_eq!(st.d.len(), 45);
+}
+
+#[test]
+fn indicator_values() {
+    let bars = ramp(60);
+    // The closes rise 0.5 a bar from 100.2, so the 10-bar SMA at bar 9 is 102.45.
+    let s = sma(&bars, 10);
+    assert!((s[0].value - 102.45).abs() < 1e-9);
+    // Only gains, so RSI is 100.
+    assert!((rsi(&bars, 14)[0].value - 100.0).abs() < 1e-9);
+    // True range is the 2.0 high-low span on every bar.
+    assert!((atr(&bars, 14)[0].value - 2.0).abs() < 1e-9);
+}
+
+#[test]
+fn paper_trade_round_trip() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 50_000 * PRICE_SCALE);
+    let ord = eng.place_order(1, Side::Long, OrderKind::Market, PRICE_SCALE, 0, 0, 0, 0, 1000).unwrap();
+    assert_eq!(ord.id, 1);
+    assert_eq!(eng.positions.len(), 1);
+    // Entry fee: 0.04% of $50,000 = $20.
+    assert_eq!(eng.fees_micro, 20 * PRICE_SCALE);
+
+    eng.mark(1, 51_000 * PRICE_SCALE, 2000);
+    assert_eq!(eng.positions[0].unrealized_pnl_micro, 1_000 * PRICE_SCALE);
+
+    let id = eng.positions[0].id;
+    let closed = eng.close_position(id, 0, 3000).unwrap();
+    assert_eq!(closed.realized_pnl_micro, 1_000 * PRICE_SCALE);
+    assert_eq!(eng.positions.len(), 0);
+    // $100,000 - $20 entry fee + $1,000 profit - $20.40 exit fee.
+    assert_eq!(eng.balance_micro, 100_959_600_000);
+}
+
+#[test]
+fn limit_stop_loss_and_partial_close() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 100 * PRICE_SCALE);
+    // A buy limit below the market waits, and reserves margin.
+    eng.place_order(1, Side::Long, OrderKind::Limit, 10 * PRICE_SCALE, 95 * PRICE_SCALE, 0, 90 * PRICE_SCALE, 0, 0).unwrap();
+    assert_eq!(eng.orders.len(), 1);
+    assert_eq!(eng.account_snapshot().margin_used_micro, 95 * PRICE_SCALE);
+    eng.mark(1, 95 * PRICE_SCALE, 1);
+    assert_eq!(eng.orders.len(), 0);
+    assert_eq!(eng.positions.len(), 1);
+    // Half off at 97.
+    eng.mark(1, 97 * PRICE_SCALE, 2);
+    let id = eng.positions[0].id;
+    eng.close_position(id, 5 * PRICE_SCALE, 3).unwrap();
+    assert_eq!(eng.positions[0].qty_micro, 5 * PRICE_SCALE);
+    // The stop loss at 90 closes the rest.
+    let closed = eng.mark(1, 89 * PRICE_SCALE, 4);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(eng.positions.len(), 0);
+    // A stop loss above the entry of a long is refused.
+    assert!(eng.place_order(1, Side::Long, OrderKind::Market, PRICE_SCALE, 0, 0, 200 * PRICE_SCALE, 0, 5).is_err());
+}
+
+#[test]
+fn series_and_book() {
+    let book = OrderBook::synthetic_from_mid(1, 96_500 * PRICE_SCALE, 100_000, 10);
+    assert_eq!(book.bids.len(), 10);
+    assert_eq!(book.asks.len(), 10);
+    assert_eq!(book.spread_micro().unwrap(), 100_000);
+
+    let mut s = CandleSeries::new(1, Timeframe::M1);
+    s.ingest_tick(120, 100.0, 10.0);
+    s.ingest_tick(135, 102.5, 5.0);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s.at(0).high, 102.5);
+    s.ingest_tick(185, 101.0, 1.0);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s.at(1).open, 102.5);
+
+    let bars = ramp(60);
+    assert_eq!(find_bar_index(&bars, bars[10].time + 5), Some(10));
+    assert_eq!(find_bar_index(&bars, 0), None);
+    assert_eq!(resample(&bars, Timeframe::M5).len(), 12);
+}
+
+#[test]
+fn alerts_and_replay() {
+    let mut lines = vec![AlertLine::horizontal(1, 1, 100.0, String::from("level"))];
+    assert_eq!(evaluate_line_alerts(&mut lines, 1, 99.0, 101.0, 1_000).len(), 1);
+    // Cooldown: crossing back right away does not fire again.
+    assert_eq!(evaluate_line_alerts(&mut lines, 1, 101.0, 99.0, 1_010).len(), 0);
+    assert_eq!(evaluate_line_alerts(&mut lines, 1, 99.0, 101.0, 1_100).len(), 1);
+
+    let mut r = ReplayController::new(1, 50);
+    r.start(10);
+    r.set_speed(5);
+    r.play();
+    r.tick();
+    assert_eq!(r.cursor, 15);
+    r.seek(1_000);
+    assert_eq!(r.cursor, 49);
+    r.tick();
+    assert!(r.state == ReplayState::Paused);
+}
+
+#[test]
+fn seed_history_is_continuous() {
+    let p = SeedProvider::new();
+    let mins = p.minute_history(1, 1_440, 1_797_700_000);
+    assert_eq!(mins.len(), 1_440);
+    assert_eq!(mins[1_439].time, (1_797_700_000 / 60) * 60);
+    let days = p.daily_history(1, 30, mins[0].time, mins[0].open);
+    assert_eq!(days.len(), 30);
+    assert!((days[29].close - mins[0].open).abs() < 1e-6);
+}

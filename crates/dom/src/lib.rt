@@ -1,0 +1,74 @@
+//! Depth of market: an L2 ladder around the mid price, with spread, cumulative depth
+//! and order-book imbalance. Without a live exchange feed the ladder is synthetic, and
+//! its sizes shift with the price so the book moves like a real one.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+#[derive(Copy, Clone)]
+pub struct BookLevel {
+    pub price_micro: i64,
+    pub size_micro: i64,
+    pub cumulative_micro: i64,
+}
+
+pub struct OrderBook {
+    pub symbol_id: u32,
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+}
+
+fn level_size(i: usize, seed: u64) -> i64 {
+    let mut x = seed ^ ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    let base = ((i as i64) + 1) * 120_000;
+    base + ((x % 900_000) as i64)
+}
+
+impl OrderBook {
+    /// A ladder of `levels` prices each side of `mid_micro`, one tick apart, starting
+    /// half a tick away so the spread is one tick.
+    pub fn synthetic_from_mid(symbol_id: u32, mid_micro: i64, tick_micro: i64, levels: usize) -> OrderBook {
+        let tick = if tick_micro > 0 { tick_micro } else { 1 };
+        let mid = (mid_micro / tick) * tick;
+        let seed = (mid as u64) ^ ((symbol_id as u64) << 40);
+        let mut bids: Vec<BookLevel> = Vec::with_capacity(levels);
+        let mut asks: Vec<BookLevel> = Vec::with_capacity(levels);
+        let mut cum_bid: i64 = 0;
+        let mut cum_ask: i64 = 0;
+        let mut i: usize = 0;
+        while i < levels {
+            let step = (i as i64) * tick;
+            let bid_size = level_size(i, seed);
+            let ask_size = level_size(i, seed ^ 0x5555_5555_5555_5555);
+            cum_bid += bid_size;
+            cum_ask += ask_size;
+            let bid_price = mid - step;
+            bids.push(BookLevel { price_micro: if bid_price > 0 { bid_price } else { tick }, size_micro: bid_size, cumulative_micro: cum_bid });
+            asks.push(BookLevel { price_micro: mid + tick + step, size_micro: ask_size, cumulative_micro: cum_ask });
+            i += 1;
+        }
+        OrderBook { symbol_id, bids, asks }
+    }
+
+    pub fn spread_micro(&self) -> Option<i64> {
+        if self.bids.len() == 0 || self.asks.len() == 0 {
+            return None;
+        }
+        Some(self.asks[0].price_micro - self.bids[0].price_micro)
+    }
+
+    /// (bid depth - ask depth) / (bid depth + ask depth), from -1 to 1.
+    pub fn imbalance(&self) -> f64 {
+        let nb = self.bids.len();
+        let na = self.asks.len();
+        if nb == 0 || na == 0 {
+            return 0.0;
+        }
+        let b = self.bids[nb - 1].cumulative_micro as f64;
+        let a = self.asks[na - 1].cumulative_micro as f64;
+        if a + b <= 0.0 { 0.0 } else { (b - a) / (a + b) }
+    }
+}

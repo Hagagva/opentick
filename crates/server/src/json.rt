@@ -1,0 +1,213 @@
+//! JSON encoders for the API. Money and quantities go out as decimals; the engine keeps
+//! them as integer micro-units.
+
+#![dialect(Rust)]
+
+use std::fmt::Write;
+use opentick_dom::OrderBook;
+use opentick_geometry::AlertLine;
+use opentick_indicators::IndicatorPoint;
+use opentick_types::{AccountSnapshot, Candle, CloseReason, ClosedPosition, Fill, Instrument, Order, OrderKind, Position, Side};
+
+pub fn micro(v: i64) -> f64 {
+    (v as f64) / 1e6
+}
+
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn side_str(side: Side) -> &'static str {
+    match side {
+        Side::Long => "LONG",
+        Side::Short => "SHORT",
+    }
+}
+
+fn kind_str(kind: OrderKind) -> &'static str {
+    match kind {
+        OrderKind::Market => "MARKET",
+        OrderKind::Limit => "LIMIT",
+        OrderKind::Stop => "STOP",
+        OrderKind::StopLimit => "STOP_LIMIT",
+    }
+}
+
+fn reason_str(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::Manual => "MANUAL",
+        CloseReason::StopLoss => "STOP_LOSS",
+        CloseReason::TakeProfit => "TAKE_PROFIT",
+    }
+}
+
+pub fn encode_candles(bars: &[Candle]) -> String {
+    let mut s = String::with_capacity(bars.len() * 96 + 2);
+    s.push('[');
+    let mut i: usize = 0;
+    while i < bars.len() {
+        if i > 0 { s.push(','); }
+        let c = bars[i];
+        let _ = write!(s, "{{\"t\":{},\"o\":{:.6},\"h\":{:.6},\"l\":{:.6},\"c\":{:.6},\"v\":{:.3}}}", c.time, c.open, c.high, c.low, c.close, c.volume);
+        i += 1;
+    }
+    s.push(']');
+    s
+}
+
+/// Points at or after `from_time` only, so a chart gets values for the bars it shows.
+pub fn encode_indicator(pts: &[IndicatorPoint], from_time: u64) -> String {
+    let mut s = String::with_capacity(pts.len() * 32 + 2);
+    s.push('[');
+    let mut first = true;
+    let mut i: usize = 0;
+    while i < pts.len() {
+        if pts[i].time >= from_time && pts[i].value.is_finite() {
+            if !first { s.push(','); }
+            first = false;
+            let _ = write!(s, "{{\"t\":{},\"v\":{:.6}}}", pts[i].time, pts[i].value);
+        }
+        i += 1;
+    }
+    s.push(']');
+    s
+}
+
+pub fn encode_dom(book: &OrderBook) -> String {
+    let mut s = String::from("{\"bids\":[");
+    let mut i: usize = 0;
+    while i < book.bids.len() {
+        if i > 0 { s.push(','); }
+        let b = book.bids[i];
+        let _ = write!(s, "{{\"p\":{:.6},\"s\":{:.4},\"c\":{:.4}}}", micro(b.price_micro), micro(b.size_micro), micro(b.cumulative_micro));
+        i += 1;
+    }
+    s.push_str("],\"asks\":[");
+    let mut j: usize = 0;
+    while j < book.asks.len() {
+        if j > 0 { s.push(','); }
+        let a = book.asks[j];
+        let _ = write!(s, "{{\"p\":{:.6},\"s\":{:.4},\"c\":{:.4}}}", micro(a.price_micro), micro(a.size_micro), micro(a.cumulative_micro));
+        j += 1;
+    }
+    let spread = match book.spread_micro() { Some(v) => micro(v), None => 0.0 };
+    let _ = write!(s, "],\"spread\":{:.6},\"imbalance\":{:.4}}}", spread, book.imbalance());
+    s
+}
+
+pub fn encode_snapshot(snap: &AccountSnapshot) -> String {
+    format!(
+        "{{\"balance\":{:.2},\"equity\":{:.2},\"marginUsed\":{:.2},\"freeMargin\":{:.2},\"unrealizedPnl\":{:.2},\"realizedPnl\":{:.2},\"fees\":{:.2}}}",
+        micro(snap.balance_micro),
+        micro(snap.equity_micro),
+        micro(snap.margin_used_micro),
+        micro(snap.free_margin_micro),
+        micro(snap.unrealized_pnl_micro),
+        micro(snap.realized_pnl_micro),
+        micro(snap.fees_micro)
+    )
+}
+
+pub fn encode_position(p: &Position) -> String {
+    format!(
+        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"qty\":{:.6},\"entry\":{:.6},\"mark\":{:.6},\"sl\":{:.6},\"tp\":{:.6},\"margin\":{:.2},\"pnl\":{:.2},\"openedMs\":{}}}",
+        p.id, p.symbol_id, side_str(p.side), micro(p.qty_micro), micro(p.entry_micro), micro(p.current_micro),
+        micro(p.sl_micro), micro(p.tp_micro), micro(p.margin_micro), micro(p.unrealized_pnl_micro), p.opened_ms
+    )
+}
+
+pub fn encode_order(o: &Order) -> String {
+    format!(
+        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"kind\":\"{}\",\"qty\":{:.6},\"limit\":{:.6},\"stop\":{:.6},\"sl\":{:.6},\"tp\":{:.6},\"reserved\":{:.2},\"createdMs\":{}}}",
+        o.id, o.symbol_id, side_str(o.side), kind_str(o.kind), micro(o.qty_micro), micro(o.limit_price_micro),
+        micro(o.stop_price_micro), micro(o.sl_micro), micro(o.tp_micro), micro(o.reserved_margin_micro), o.created_ms
+    )
+}
+
+pub fn encode_fill(f: &Fill) -> String {
+    format!(
+        "{{\"id\":{},\"orderId\":{},\"symbolId\":{},\"side\":\"{}\",\"qty\":{:.6},\"price\":{:.6},\"fee\":{:.2},\"ms\":{}}}",
+        f.id, f.order_id, f.symbol_id, side_str(f.side), micro(f.qty_micro), micro(f.price_micro), micro(f.fee_micro), f.timestamp_ms
+    )
+}
+
+pub fn encode_closed(c: &ClosedPosition) -> String {
+    format!(
+        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"qty\":{:.6},\"entry\":{:.6},\"exit\":{:.6},\"pnl\":{:.2},\"fee\":{:.2},\"reason\":\"{}\",\"ms\":{}}}",
+        c.id, c.symbol_id, side_str(c.side), micro(c.qty_micro), micro(c.entry_micro), micro(c.exit_micro),
+        micro(c.realized_pnl_micro), micro(c.fee_micro), reason_str(c.reason), c.closed_ms
+    )
+}
+
+pub fn encode_account(snap: &AccountSnapshot, positions: &[Position], orders: &[Order], fills: &[Fill], closed: &[ClosedPosition]) -> String {
+    let mut s = String::from("{\"account\":");
+    s.push_str(&encode_snapshot(snap));
+    s.push_str(",\"positions\":[");
+    let mut i: usize = 0;
+    while i < positions.len() {
+        if i > 0 { s.push(','); }
+        s.push_str(&encode_position(&positions[i]));
+        i += 1;
+    }
+    s.push_str("],\"orders\":[");
+    let mut j: usize = 0;
+    while j < orders.len() {
+        if j > 0 { s.push(','); }
+        s.push_str(&encode_order(&orders[j]));
+        j += 1;
+    }
+    // Newest first, at most 100 of each.
+    s.push_str("],\"fills\":[");
+    let mut k: usize = 0;
+    while k < fills.len() && k < 100 {
+        if k > 0 { s.push(','); }
+        s.push_str(&encode_fill(&fills[fills.len() - 1 - k]));
+        k += 1;
+    }
+    s.push_str("],\"closed\":[");
+    let mut m: usize = 0;
+    while m < closed.len() && m < 100 {
+        if m > 0 { s.push(','); }
+        s.push_str(&encode_closed(&closed[closed.len() - 1 - m]));
+        m += 1;
+    }
+    s.push_str("]}");
+    s
+}
+
+pub fn encode_instrument(inst: &Instrument, last: f64, bid: f64, ask: f64, change_pct: f64) -> String {
+    format!(
+        "{{\"id\":{},\"symbol\":\"{}\",\"base\":\"{}\",\"quote\":\"{}\",\"tick\":{:.6},\"maxLeverage\":{},\"last\":{:.6},\"bid\":{:.6},\"ask\":{:.6},\"change24h\":{:.4}}}",
+        inst.id, escape(&inst.symbol), escape(&inst.base_asset), escape(&inst.quote_asset), micro(inst.tick_size_micro),
+        inst.max_leverage, last, bid, ask, change_pct
+    )
+}
+
+pub fn encode_alert(a: &AlertLine) -> String {
+    let kind = match a.kind {
+        opentick_geometry::DrawingKind::Horizontal => "horizontal",
+        opentick_geometry::DrawingKind::Trendline => "trendline",
+        opentick_geometry::DrawingKind::Ray => "ray",
+        opentick_geometry::DrawingKind::Extended => "extended",
+    };
+    format!(
+        "{{\"id\":{},\"symbolId\":{},\"kind\":\"{}\",\"t1\":{},\"p1\":{:.6},\"t2\":{},\"p2\":{:.6},\"enabled\":{},\"label\":\"{}\"}}",
+        a.id, a.symbol_id, kind, a.time1, a.price1, a.time2, a.price2, a.enabled, escape(&a.label)
+    )
+}

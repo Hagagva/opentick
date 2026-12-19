@@ -1,0 +1,135 @@
+//! Candle storage: live tick ingestion, lookups by time and timeframe resampling.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use opentick_types::{Candle, Timeframe};
+
+pub struct CandleSeries {
+    pub symbol_id: u32,
+    pub timeframe: Timeframe,
+    pub bars: Vec<Candle>,
+}
+
+impl CandleSeries {
+    pub fn new(symbol_id: u32, timeframe: Timeframe) -> CandleSeries {
+        CandleSeries { symbol_id, timeframe, bars: Vec::new() }
+    }
+
+    pub fn from_bars(symbol_id: u32, timeframe: Timeframe, bars: Vec<Candle>) -> CandleSeries {
+        CandleSeries { symbol_id, timeframe, bars }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bars.len() == 0
+    }
+
+    pub fn last_close(&self) -> Option<f64> {
+        let n = self.bars.len();
+        if n == 0 { None } else { Some(self.bars[n - 1].close) }
+    }
+
+    /// Updates the bar that `timestamp_sec` falls in, or opens a new one.
+    /// A tick older than the last bar is ignored, so bars stay in time order.
+    pub fn ingest_tick(&mut self, timestamp_sec: u64, price: f64, volume_delta: f64) {
+        let step = self.timeframe.interval_secs();
+        let bucket = (timestamp_sec / step) * step;
+        let n = self.bars.len();
+        if n > 0 {
+            let last_idx = n - 1;
+            let last = self.bars[last_idx];
+            if bucket < last.time {
+                return;
+            }
+            if last.time == bucket {
+                let hi = if price > last.high { price } else { last.high };
+                let lo = if price < last.low { price } else { last.low };
+                self.bars[last_idx] = Candle {
+                    time: last.time,
+                    open: last.open,
+                    high: hi,
+                    low: lo,
+                    close: price,
+                    volume: last.volume + volume_delta,
+                };
+                return;
+            }
+            // A new bar opens at the previous close, so the chart has no gaps.
+            let open = last.close;
+            let hi = if price > open { price } else { open };
+            let lo = if price < open { price } else { open };
+            self.bars.push(Candle { time: bucket, open, high: hi, low: lo, close: price, volume: volume_delta });
+            return;
+        }
+        self.bars.push(Candle { time: bucket, open: price, high: price, low: price, close: price, volume: volume_delta });
+    }
+
+    pub fn at(&self, idx: usize) -> Candle {
+        self.bars[idx]
+    }
+}
+
+/// Index of the last bar whose time is at or before `target_time`, by binary search.
+pub fn find_bar_index(bars: &[Candle], target_time: u64) -> Option<usize> {
+    let n = bars.len();
+    if n == 0 {
+        return None;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if bars[mid].time <= target_time {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 { None } else { Some(lo - 1) }
+}
+
+/// Aggregates candles into a higher timeframe. Input must be in time order.
+pub fn resample(src: &[Candle], target_tf: Timeframe) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::new();
+    let step = target_tf.interval_secs();
+    let mut i: usize = 0;
+    while i < src.len() {
+        let c = src[i];
+        let bucket = (c.time / step) * step;
+        let out_len = out.len();
+        if out_len > 0 && out[out_len - 1].time == bucket {
+            let prev = out[out_len - 1];
+            let hi = if c.high > prev.high { c.high } else { prev.high };
+            let lo = if c.low < prev.low { c.low } else { prev.low };
+            out[out_len - 1] = Candle {
+                time: bucket,
+                open: prev.open,
+                high: hi,
+                low: lo,
+                close: c.close,
+                volume: prev.volume + c.volume,
+            };
+        } else {
+            out.push(Candle { time: bucket, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The last `count` bars, as a new vector.
+pub fn tail(src: &[Candle], count: usize) -> Vec<Candle> {
+    let n = src.len();
+    let start = if n > count { n - count } else { 0 };
+    let mut out: Vec<Candle> = Vec::with_capacity(n - start);
+    let mut i = start;
+    while i < n {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}

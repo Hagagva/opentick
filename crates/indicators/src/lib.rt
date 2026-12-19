@@ -1,0 +1,300 @@
+//! The eight technical indicators: SMA, EMA, RSI, MACD, Bollinger Bands, ATR,
+//! Stochastic and VWAP. Each returns points keyed by bar time, starting at the first
+//! bar that has enough history, so `length(result) <= length(candles)`.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use opentick_types::Candle;
+
+#[derive(Copy, Clone)]
+pub struct IndicatorPoint {
+    pub time: u64,
+    pub value: f64,
+}
+
+pub struct MacdSeries {
+    pub macd: Vec<IndicatorPoint>,
+    pub signal: Vec<IndicatorPoint>,
+    pub histogram: Vec<IndicatorPoint>,
+}
+
+pub struct BollingerSeries {
+    pub upper: Vec<IndicatorPoint>,
+    pub middle: Vec<IndicatorPoint>,
+    pub lower: Vec<IndicatorPoint>,
+}
+
+pub struct StochasticSeries {
+    pub k: Vec<IndicatorPoint>,
+    pub d: Vec<IndicatorPoint>,
+}
+
+/// Simple moving average of closes, as a sliding window sum.
+pub fn sma(candles: &[Candle], period: usize) -> Vec<IndicatorPoint> {
+    let n = candles.len();
+    let mut out: Vec<IndicatorPoint> = Vec::new();
+    if period == 0 || n < period {
+        return out;
+    }
+    let mut window_sum: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < period {
+        window_sum += candles[i].close;
+        i += 1;
+    }
+    let denom = period as f64;
+    out.push(IndicatorPoint { time: candles[period - 1].time, value: window_sum / denom });
+    while i < n {
+        window_sum += candles[i].close - candles[i - period].close;
+        out.push(IndicatorPoint { time: candles[i].time, value: window_sum / denom });
+        i += 1;
+    }
+    out
+}
+
+/// Exponential moving average, seeded with the SMA of the first `period` closes.
+pub fn ema(candles: &[Candle], period: usize) -> Vec<IndicatorPoint> {
+    let n = candles.len();
+    let mut out: Vec<IndicatorPoint> = Vec::new();
+    if period == 0 || n < period {
+        return out;
+    }
+    let mut seed_sum: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < period {
+        seed_sum += candles[i].close;
+        i += 1;
+    }
+    let k = 2.0 / ((period as f64) + 1.0);
+    let mut prev = seed_sum / (period as f64);
+    out.push(IndicatorPoint { time: candles[period - 1].time, value: prev });
+    while i < n {
+        prev = (candles[i].close - prev) * k + prev;
+        out.push(IndicatorPoint { time: candles[i].time, value: prev });
+        i += 1;
+    }
+    out
+}
+
+fn rsi_value(avg_gain: f64, avg_loss: f64) -> f64 {
+    if avg_loss == 0.0 {
+        if avg_gain == 0.0 { 50.0 } else { 100.0 }
+    } else {
+        100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
+    }
+}
+
+/// Wilder's Relative Strength Index, from 0 to 100.
+pub fn rsi(candles: &[Candle], period: usize) -> Vec<IndicatorPoint> {
+    let n = candles.len();
+    let mut out: Vec<IndicatorPoint> = Vec::new();
+    if period == 0 || n <= period {
+        return out;
+    }
+    let mut gain_sum: f64 = 0.0;
+    let mut loss_sum: f64 = 0.0;
+    let mut i: usize = 1;
+    while i <= period {
+        let delta = candles[i].close - candles[i - 1].close;
+        if delta > 0.0 { gain_sum += delta; } else { loss_sum -= delta; }
+        i += 1;
+    }
+    let p_f = period as f64;
+    let mut avg_gain = gain_sum / p_f;
+    let mut avg_loss = loss_sum / p_f;
+    out.push(IndicatorPoint { time: candles[period].time, value: rsi_value(avg_gain, avg_loss) });
+    while i < n {
+        let delta = candles[i].close - candles[i - 1].close;
+        let g = if delta > 0.0 { delta } else { 0.0 };
+        let l = if delta < 0.0 { -delta } else { 0.0 };
+        avg_gain = (avg_gain * (p_f - 1.0) + g) / p_f;
+        avg_loss = (avg_loss * (p_f - 1.0) + l) / p_f;
+        out.push(IndicatorPoint { time: candles[i].time, value: rsi_value(avg_gain, avg_loss) });
+        i += 1;
+    }
+    out
+}
+
+/// MACD line (fast EMA minus slow EMA), its signal EMA and the histogram.
+pub fn macd(candles: &[Candle], fast_period: usize, slow_period: usize, signal_period: usize) -> MacdSeries {
+    let mut macd_line: Vec<IndicatorPoint> = Vec::new();
+    let mut signal_line: Vec<IndicatorPoint> = Vec::new();
+    let mut hist: Vec<IndicatorPoint> = Vec::new();
+    if fast_period == 0 || slow_period <= fast_period || signal_period == 0 {
+        return MacdSeries { macd: macd_line, signal: signal_line, histogram: hist };
+    }
+    let fast = ema(candles, fast_period);
+    let slow = ema(candles, slow_period);
+    // fast[k] is at bar fast_period - 1 + k and slow[i] at bar slow_period - 1 + i.
+    let offset = slow_period - fast_period;
+    let mut i: usize = 0;
+    while i < slow.len() && (i + offset) < fast.len() {
+        macd_line.push(IndicatorPoint { time: slow[i].time, value: fast[i + offset].value - slow[i].value });
+        i += 1;
+    }
+    if macd_line.len() >= signal_period {
+        let mut sum: f64 = 0.0;
+        let mut j: usize = 0;
+        while j < signal_period {
+            sum += macd_line[j].value;
+            j += 1;
+        }
+        let k = 2.0 / ((signal_period as f64) + 1.0);
+        let mut prev = sum / (signal_period as f64);
+        let first = macd_line[signal_period - 1];
+        signal_line.push(IndicatorPoint { time: first.time, value: prev });
+        hist.push(IndicatorPoint { time: first.time, value: first.value - prev });
+        while j < macd_line.len() {
+            prev = (macd_line[j].value - prev) * k + prev;
+            signal_line.push(IndicatorPoint { time: macd_line[j].time, value: prev });
+            hist.push(IndicatorPoint { time: macd_line[j].time, value: macd_line[j].value - prev });
+            j += 1;
+        }
+    }
+    MacdSeries { macd: macd_line, signal: signal_line, histogram: hist }
+}
+
+/// Bollinger Bands: SMA plus and minus `std_dev_mult` population standard deviations.
+pub fn bollinger_bands(candles: &[Candle], period: usize, std_dev_mult: f64) -> BollingerSeries {
+    let n = candles.len();
+    let mut upper: Vec<IndicatorPoint> = Vec::new();
+    let mut middle: Vec<IndicatorPoint> = Vec::new();
+    let mut lower: Vec<IndicatorPoint> = Vec::new();
+    if period == 0 || n < period {
+        return BollingerSeries { upper, middle, lower };
+    }
+    let p_f = period as f64;
+    let mut i: usize = period - 1;
+    while i < n {
+        let mut sum: f64 = 0.0;
+        let mut j: usize = 0;
+        while j < period {
+            sum += candles[i - j].close;
+            j += 1;
+        }
+        let mean = sum / p_f;
+        let mut var_sum: f64 = 0.0;
+        let mut m: usize = 0;
+        while m < period {
+            let diff = candles[i - m].close - mean;
+            var_sum += diff * diff;
+            m += 1;
+        }
+        let sd = (var_sum / p_f).sqrt();
+        let t = candles[i].time;
+        middle.push(IndicatorPoint { time: t, value: mean });
+        upper.push(IndicatorPoint { time: t, value: mean + std_dev_mult * sd });
+        lower.push(IndicatorPoint { time: t, value: mean - std_dev_mult * sd });
+        i += 1;
+    }
+    BollingerSeries { upper, middle, lower }
+}
+
+fn true_range(c: Candle, prev_close: f64) -> f64 {
+    let hi_lo = c.high - c.low;
+    let hi_pc = (c.high - prev_close).abs();
+    let lo_pc = (c.low - prev_close).abs();
+    if hi_lo >= hi_pc && hi_lo >= lo_pc {
+        hi_lo
+    } else if hi_pc >= lo_pc {
+        hi_pc
+    } else {
+        lo_pc
+    }
+}
+
+/// Average True Range with Wilder smoothing.
+pub fn atr(candles: &[Candle], period: usize) -> Vec<IndicatorPoint> {
+    let n = candles.len();
+    let mut out: Vec<IndicatorPoint> = Vec::new();
+    if period == 0 || n <= period {
+        return out;
+    }
+    let mut tr_sum: f64 = 0.0;
+    let mut i: usize = 1;
+    while i <= period {
+        tr_sum += true_range(candles[i], candles[i - 1].close);
+        i += 1;
+    }
+    let p_f = period as f64;
+    let mut prev = tr_sum / p_f;
+    out.push(IndicatorPoint { time: candles[period].time, value: prev });
+    while i < n {
+        prev = (prev * (p_f - 1.0) + true_range(candles[i], candles[i - 1].close)) / p_f;
+        out.push(IndicatorPoint { time: candles[i].time, value: prev });
+        i += 1;
+    }
+    out
+}
+
+/// Stochastic oscillator: %K over `k_period` bars and %D, its `d_period` SMA.
+pub fn stochastic(candles: &[Candle], k_period: usize, d_period: usize) -> StochasticSeries {
+    let n = candles.len();
+    let mut k_pts: Vec<IndicatorPoint> = Vec::new();
+    let mut d_pts: Vec<IndicatorPoint> = Vec::new();
+    if k_period == 0 || d_period == 0 || n < k_period {
+        return StochasticSeries { k: k_pts, d: d_pts };
+    }
+    let mut i: usize = k_period - 1;
+    while i < n {
+        let mut highest = candles[i].high;
+        let mut lowest = candles[i].low;
+        let mut j: usize = 1;
+        while j < k_period {
+            let c = candles[i - j];
+            if c.high > highest { highest = c.high; }
+            if c.low < lowest { lowest = c.low; }
+            j += 1;
+        }
+        let span = highest - lowest;
+        let k_val = if span <= 1e-12 { 50.0 } else { ((candles[i].close - lowest) / span) * 100.0 };
+        k_pts.push(IndicatorPoint { time: candles[i].time, value: k_val });
+        i += 1;
+    }
+    if k_pts.len() >= d_period {
+        let mut sum: f64 = 0.0;
+        let mut m: usize = 0;
+        while m < d_period {
+            sum += k_pts[m].value;
+            m += 1;
+        }
+        let df = d_period as f64;
+        d_pts.push(IndicatorPoint { time: k_pts[d_period - 1].time, value: sum / df });
+        while m < k_pts.len() {
+            sum += k_pts[m].value - k_pts[m - d_period].value;
+            d_pts.push(IndicatorPoint { time: k_pts[m].time, value: sum / df });
+            m += 1;
+        }
+    }
+    StochasticSeries { k: k_pts, d: d_pts }
+}
+
+/// Volume-weighted average price. With `session_secs > 0` it restarts at each session
+/// boundary (86_400 gives a daily UTC session, as charting terminals do for intraday
+/// charts); with 0 it accumulates over every candle given.
+pub fn vwap(candles: &[Candle], session_secs: u64) -> Vec<IndicatorPoint> {
+    let mut out: Vec<IndicatorPoint> = Vec::with_capacity(candles.len());
+    let mut cum_pv: f64 = 0.0;
+    let mut cum_vol: f64 = 0.0;
+    let mut session: u64 = 0;
+    let mut i: usize = 0;
+    while i < candles.len() {
+        let c = candles[i];
+        if session_secs > 0 {
+            let this_session = c.time / session_secs;
+            if i == 0 || this_session != session {
+                cum_pv = 0.0;
+                cum_vol = 0.0;
+                session = this_session;
+            }
+        }
+        let typical = (c.high + c.low + c.close) / 3.0;
+        cum_pv += typical * c.volume;
+        cum_vol += c.volume;
+        let val = if cum_vol > 0.0 { cum_pv / cum_vol } else { typical };
+        out.push(IndicatorPoint { time: c.time, value: val });
+        i += 1;
+    }
+    out
+}

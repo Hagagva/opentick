@@ -1,0 +1,736 @@
+//! OpenTick server: serves the terminal UI and its JSON API from one process.
+//!
+//! A ticker thread moves every market twice a second: it extends the candles, marks the
+//! paper account to market (filling orders and triggering stop losses and take profits),
+//! checks price alerts and advances bar replays. Each HTTP connection gets a thread.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod http;
+mod json;
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use opentick_adapters::{MarketDataProvider, SeedProvider};
+use opentick_dom::OrderBook;
+use opentick_engine::PaperEngine;
+use opentick_geometry::{AlertLine, DrawingKind, evaluate_line_alerts};
+use opentick_indicators::{atr, bollinger_bands, ema, macd, rsi, sma, stochastic, vwap};
+use opentick_replay::{ReplayController, ReplayState};
+use opentick_series::{CandleSeries, find_bar_index, resample, tail};
+use opentick_types::{Candle, Instrument, OrderKind, PRICE_SCALE, Side, Timeframe};
+
+const TERMINAL_HTML: &str = include_str!("assets/terminal.html");
+
+/// One-minute history kept in memory: 30 days.
+const HISTORY_MINUTES: usize = 30 * 1_440;
+/// Daily history before the one-minute window: about two years.
+const DAILY_DAYS: usize = 700;
+const TICK_MS: u64 = 500;
+const MAX_EVENTS: usize = 200;
+
+struct Market {
+    instrument: Instrument,
+    minutes: CandleSeries,
+    daily_old: Vec<Candle>,
+    last_price: f64,
+    replay: ReplayController,
+    replay_tf: Timeframe,
+}
+
+struct Event {
+    seq: u64,
+    json: String,
+}
+
+struct AppState {
+    provider: SeedProvider,
+    markets: Vec<Market>,
+    engine: PaperEngine,
+    alerts: Vec<AlertLine>,
+    next_alert_id: u64,
+    events: Vec<Event>,
+    next_seq: u64,
+}
+
+impl AppState {
+    fn market_index(&self, symbol_id: u32) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.markets.len() {
+            if self.markets[i].instrument.id == symbol_id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn push_event(&mut self, json: String) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.events.len() >= MAX_EVENTS {
+            self.events.remove(0);
+        }
+        self.events.push(Event { seq, json });
+    }
+}
+
+fn now_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() * 1000 + (d.subsec_millis() as u64),
+        Err(_) => 0,
+    }
+}
+
+fn to_micro(v: f64) -> i64 {
+    (v * (PRICE_SCALE as f64)).round() as i64
+}
+
+fn tf_from_label(label: &str) -> Option<Timeframe> {
+    match label {
+        "1m" => Some(Timeframe::M1),
+        "5m" => Some(Timeframe::M5),
+        "15m" => Some(Timeframe::M15),
+        "30m" => Some(Timeframe::M30),
+        "1h" => Some(Timeframe::H1),
+        "4h" => Some(Timeframe::H4),
+        "1d" => Some(Timeframe::D1),
+        "1w" => Some(Timeframe::W1),
+        _ => None,
+    }
+}
+
+fn tf_label(tf: Timeframe) -> &'static str {
+    match tf {
+        Timeframe::M1 => "1m",
+        Timeframe::M5 => "5m",
+        Timeframe::M15 => "15m",
+        Timeframe::M30 => "30m",
+        Timeframe::H1 => "1h",
+        Timeframe::H4 => "4h",
+        Timeframe::D1 => "1d",
+        Timeframe::W1 => "1w",
+    }
+}
+
+fn init_state() -> AppState {
+    let provider = SeedProvider::new();
+    let mut engine = PaperEngine::new();
+    let mut markets: Vec<Market> = Vec::new();
+    let now_sec = now_ms() / 1000;
+    for inst in provider.instruments() {
+        let minutes = provider.minute_history(inst.id, HISTORY_MINUTES, now_sec);
+        let first_open = if minutes.len() > 0 { minutes[0].open } else { 1.0 };
+        let first_time = if minutes.len() > 0 { minutes[0].time } else { now_sec };
+        let daily_old = provider.daily_history(inst.id, DAILY_DAYS, first_time, first_open);
+        let last = if minutes.len() > 0 { minutes[minutes.len() - 1].close } else { first_open };
+        engine.set_last_price(inst.id, to_micro(last));
+        let len = minutes.len();
+        let id = inst.id;
+        markets.push(Market {
+            instrument: inst,
+            minutes: CandleSeries::from_bars(id, Timeframe::M1, minutes),
+            daily_old,
+            last_price: last,
+            replay: ReplayController::new(id, len),
+            replay_tf: Timeframe::M1,
+        });
+    }
+    AppState { provider, markets, engine, alerts: Vec::new(), next_alert_id: 1, events: Vec::new(), next_seq: 1 }
+}
+
+/// Candles of `tf` built from the one-minute history, cut at `cutoff_sec` if given.
+fn bars_for(m: &Market, tf: Timeframe, cutoff_sec: Option<u64>) -> Vec<Candle> {
+    let all: &[Candle] = &m.minutes.bars;
+    let visible = match cutoff_sec {
+        Some(c) => match find_bar_index(all, c) {
+            Some(i) => i + 1,
+            None => 0,
+        },
+        None => all.len(),
+    };
+    let mins: &[Candle] = &all[..visible];
+    match tf {
+        Timeframe::M1 => mins.to_vec(),
+        Timeframe::D1 => daily_bars(m, mins, cutoff_sec),
+        Timeframe::W1 => resample(&daily_bars(m, mins, cutoff_sec), Timeframe::W1),
+        _ => resample(mins, tf),
+    }
+}
+
+fn daily_bars(m: &Market, mins: &[Candle], cutoff_sec: Option<u64>) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::with_capacity(m.daily_old.len() + 40);
+    let mut i: usize = 0;
+    while i < m.daily_old.len() {
+        let keep = match cutoff_sec { Some(c) => m.daily_old[i].time <= c, None => true };
+        if keep {
+            out.push(m.daily_old[i]);
+        }
+        i += 1;
+    }
+    let recent = resample(mins, Timeframe::D1);
+    out.extend_from_slice(&recent);
+    out
+}
+
+/// End of the replay's visible history, in seconds, if a replay is on.
+fn replay_cutoff(m: &Market) -> Option<u64> {
+    if m.replay.state == ReplayState::Off {
+        return None;
+    }
+    let bars = bars_for(m, m.replay_tf, None);
+    if bars.len() == 0 {
+        return None;
+    }
+    let idx = if m.replay.cursor < bars.len() { m.replay.cursor } else { bars.len() - 1 };
+    Some(bars[idx].time + m.replay_tf.interval_secs() - 1)
+}
+
+/// Best bid and ask around the last price, one tick apart, as the order book shows them.
+fn quote(m: &Market) -> (f64, f64) {
+    let tick = m.instrument.tick_size_micro;
+    let book = OrderBook::synthetic_from_mid(m.instrument.id, to_micro(m.last_price), tick, 1);
+    let bid = if book.bids.len() > 0 { json::micro(book.bids[0].price_micro) } else { m.last_price };
+    let ask = if book.asks.len() > 0 { json::micro(book.asks[0].price_micro) } else { m.last_price };
+    (bid, ask)
+}
+
+fn change_24h(m: &Market) -> f64 {
+    let bars = &m.minutes.bars;
+    let n = bars.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let now = bars[n - 1].time;
+    let then = if now > 86_400 { now - 86_400 } else { 0 };
+    match find_bar_index(bars, then) {
+        Some(i) => {
+            let base = bars[i].close;
+            if base > 0.0 { (m.last_price - base) / base * 100.0 } else { 0.0 }
+        }
+        None => 0.0,
+    }
+}
+
+fn period(query: &str, key: &str, default: u64) -> usize {
+    let v = http::param_u64(query, key, default);
+    if v < 1 { 1 } else if v > 500 { 500 } else { v as usize }
+}
+
+fn handle_candles(stream: &mut TcpStream, st: &AppState, query: &str) {
+    let sym = http::param_u64(query, "symbol", 1) as u32;
+    let tf = match http::query_param(query, "tf") {
+        Some(v) => tf_from_label(&v).unwrap_or(Timeframe::M1),
+        None => Timeframe::M1,
+    };
+    let limit = {
+        let l = http::param_u64(query, "limit", 500);
+        if l < 10 { 10 } else if l > 5_000 { 5_000 } else { l as usize }
+    };
+    let idx = match st.market_index(sym) {
+        Some(i) => i,
+        None => return http::write_error(stream, "404 Not Found", "Unknown symbol"),
+    };
+    let m = &st.markets[idx];
+    let cutoff = replay_cutoff(m);
+    let bars = bars_for(m, tf, cutoff);
+    let shown = tail(&bars, limit);
+    let from = if shown.len() > 0 { shown[0].time } else { 0 };
+
+    let sma_p = period(query, "sma", 20);
+    let ema_p = period(query, "ema", 50);
+    let bb_p = period(query, "bb", 20);
+    let bb_k = {
+        let k = http::param_f64(query, "bbk", 2.0);
+        if k <= 0.0 || k > 10.0 { 2.0 } else { k }
+    };
+    let rsi_p = period(query, "rsi", 14);
+    let atr_p = period(query, "atr", 14);
+    let st_k = period(query, "stochk", 14);
+    let st_d = period(query, "stochd", 3);
+    let session = if tf == Timeframe::D1 || tf == Timeframe::W1 { 0 } else { 86_400 };
+
+    let s20 = sma(&bars, sma_p);
+    let e50 = ema(&bars, ema_p);
+    let r = rsi(&bars, rsi_p);
+    let bb = bollinger_bands(&bars, bb_p, bb_k);
+    let vw = vwap(&bars, session);
+    let md = macd(&bars, 12, 26, 9);
+    let at = atr(&bars, atr_p);
+    let so = stochastic(&bars, st_k, st_d);
+
+    let mut s = String::with_capacity(shown.len() * 400);
+    s.push_str("{\"symbolId\":");
+    s.push_str(&sym.to_string());
+    s.push_str(",\"tf\":\"");
+    s.push_str(tf_label(tf));
+    s.push_str("\",\"replay\":\"");
+    s.push_str(m.replay.state.label());
+    s.push_str("\",\"candles\":");
+    s.push_str(&json::encode_candles(&shown));
+    s.push_str(",\"sma\":");
+    s.push_str(&json::encode_indicator(&s20, from));
+    s.push_str(",\"ema\":");
+    s.push_str(&json::encode_indicator(&e50, from));
+    s.push_str(",\"bbUpper\":");
+    s.push_str(&json::encode_indicator(&bb.upper, from));
+    s.push_str(",\"bbMiddle\":");
+    s.push_str(&json::encode_indicator(&bb.middle, from));
+    s.push_str(",\"bbLower\":");
+    s.push_str(&json::encode_indicator(&bb.lower, from));
+    s.push_str(",\"vwap\":");
+    s.push_str(&json::encode_indicator(&vw, from));
+    s.push_str(",\"rsi\":");
+    s.push_str(&json::encode_indicator(&r, from));
+    s.push_str(",\"macd\":");
+    s.push_str(&json::encode_indicator(&md.macd, from));
+    s.push_str(",\"macdSignal\":");
+    s.push_str(&json::encode_indicator(&md.signal, from));
+    s.push_str(",\"macdHist\":");
+    s.push_str(&json::encode_indicator(&md.histogram, from));
+    s.push_str(",\"atr\":");
+    s.push_str(&json::encode_indicator(&at, from));
+    s.push_str(",\"stochK\":");
+    s.push_str(&json::encode_indicator(&so.k, from));
+    s.push_str(",\"stochD\":");
+    s.push_str(&json::encode_indicator(&so.d, from));
+    s.push('}');
+    http::write_json(stream, &s);
+}
+
+fn handle_instruments(stream: &mut TcpStream, st: &AppState) {
+    let mut s = String::from("[");
+    let mut i: usize = 0;
+    while i < st.markets.len() {
+        if i > 0 { s.push(','); }
+        let m = &st.markets[i];
+        let (bid, ask) = quote(m);
+        s.push_str(&json::encode_instrument(&m.instrument, m.last_price, bid, ask, change_24h(m)));
+        i += 1;
+    }
+    s.push(']');
+    http::write_json(stream, &s);
+}
+
+fn handle_dom(stream: &mut TcpStream, st: &AppState, query: &str) {
+    let sym = http::param_u64(query, "symbol", 1) as u32;
+    let levels = {
+        let l = http::param_u64(query, "levels", 12);
+        if l < 1 { 1 } else if l > 50 { 50 } else { l as usize }
+    };
+    match st.market_index(sym) {
+        Some(i) => {
+            let m = &st.markets[i];
+            let book = OrderBook::synthetic_from_mid(sym, to_micro(m.last_price), m.instrument.tick_size_micro, levels);
+            http::write_json(stream, &json::encode_dom(&book));
+        }
+        None => http::write_error(stream, "404 Not Found", "Unknown symbol"),
+    }
+}
+
+fn handle_account(stream: &mut TcpStream, st: &AppState) {
+    let e = &st.engine;
+    let snap = e.account_snapshot();
+    http::write_json(stream, &json::encode_account(&snap, &e.positions, &e.orders, &e.fills, &e.closed));
+}
+
+fn parse_side(query: &str) -> Side {
+    match http::query_param(query, "side") {
+        Some(v) => {
+            if v == "SHORT" || v == "SELL" || v == "short" || v == "sell" { Side::Short } else { Side::Long }
+        }
+        None => Side::Long,
+    }
+}
+
+fn parse_kind(query: &str) -> Option<OrderKind> {
+    match http::query_param(query, "kind") {
+        None => Some(OrderKind::Market),
+        Some(v) => match v.as_str() {
+            "MARKET" | "market" => Some(OrderKind::Market),
+            "LIMIT" | "limit" => Some(OrderKind::Limit),
+            "STOP" | "stop" => Some(OrderKind::Stop),
+            "STOP_LIMIT" | "stop_limit" => Some(OrderKind::StopLimit),
+            _ => None,
+        },
+    }
+}
+
+fn handle_place_order(stream: &mut TcpStream, st: &mut AppState, query: &str) {
+    let sym = http::param_u64(query, "symbol", 1) as u32;
+    if st.market_index(sym).is_none() {
+        return http::write_error(stream, "404 Not Found", "Unknown symbol");
+    }
+    let kind = match parse_kind(query) {
+        Some(k) => k,
+        None => return http::write_error(stream, "400 Bad Request", "Unknown order kind"),
+    };
+    let side = parse_side(query);
+    let qty = to_micro(http::param_f64(query, "qty", 0.0));
+    let price = to_micro(http::param_f64(query, "price", 0.0));
+    let stop = to_micro(http::param_f64(query, "stop", 0.0));
+    let sl = to_micro(http::param_f64(query, "sl", 0.0));
+    let tp = to_micro(http::param_f64(query, "tp", 0.0));
+    match st.engine.place_order(sym, side, kind, qty, price, stop, sl, tp, now_ms()) {
+        Ok(o) => {
+            let filled = o.status == opentick_types::OrderStatus::Filled;
+            let resp = format!("{{\"ok\":true,\"orderId\":{},\"filled\":{}}}", o.id, filled);
+            http::write_json(stream, &resp);
+        }
+        Err(e) => http::write_error(stream, "400 Bad Request", e.message()),
+    }
+}
+
+fn handle_alert_create(stream: &mut TcpStream, st: &mut AppState, query: &str) {
+    let sym = http::param_u64(query, "symbol", 1) as u32;
+    if st.market_index(sym).is_none() {
+        return http::write_error(stream, "404 Not Found", "Unknown symbol");
+    }
+    let p1 = http::param_f64(query, "p1", 0.0);
+    if p1 <= 0.0 {
+        return http::write_error(stream, "400 Bad Request", "Alert price must be positive");
+    }
+    let mut label = http::query_param(query, "label").unwrap_or(String::new());
+    if label.len() > 80 {
+        label = String::from("Alert");
+    }
+    let id = st.next_alert_id;
+    st.next_alert_id += 1;
+    let kind = match http::query_param(query, "kind") {
+        Some(v) => match v.as_str() {
+            "trendline" => DrawingKind::Trendline,
+            "ray" => DrawingKind::Ray,
+            "extended" => DrawingKind::Extended,
+            _ => DrawingKind::Horizontal,
+        },
+        None => DrawingKind::Horizontal,
+    };
+    let line = if kind == DrawingKind::Horizontal {
+        AlertLine::horizontal(id, sym, p1, label)
+    } else {
+        let t1 = http::param_u64(query, "t1", 0);
+        let t2 = http::param_u64(query, "t2", 0);
+        let p2 = http::param_f64(query, "p2", p1);
+        if t1 == t2 {
+            return http::write_error(stream, "400 Bad Request", "A sloped alert needs two different times");
+        }
+        AlertLine::trendline(id, sym, t1, p1, t2, p2, kind, label)
+    };
+    let body = format!("{{\"ok\":true,\"alert\":{}}}", json::encode_alert(&line));
+    st.alerts.push(line);
+    http::write_json(stream, &body);
+}
+
+fn handle_alert_list(stream: &mut TcpStream, st: &AppState, query: &str) {
+    let sym = http::param_u64(query, "symbol", 0) as u32;
+    let mut s = String::from("[");
+    let mut first = true;
+    let mut i: usize = 0;
+    while i < st.alerts.len() {
+        if sym == 0 || st.alerts[i].symbol_id == sym {
+            if !first { s.push(','); }
+            first = false;
+            s.push_str(&json::encode_alert(&st.alerts[i]));
+        }
+        i += 1;
+    }
+    s.push(']');
+    http::write_json(stream, &s);
+}
+
+fn handle_alert_delete(stream: &mut TcpStream, st: &mut AppState, query: &str) {
+    let id = http::param_u64(query, "id", 0);
+    let mut i: usize = 0;
+    while i < st.alerts.len() {
+        if st.alerts[i].id == id {
+            st.alerts.remove(i);
+            return http::write_json(stream, "{\"ok\":true}");
+        }
+        i += 1;
+    }
+    http::write_error(stream, "404 Not Found", "Alert not found")
+}
+
+fn replay_json(m: &Market) -> String {
+    let bars = bars_for(m, m.replay_tf, None);
+    let time = if bars.len() > 0 && m.replay.cursor < bars.len() { bars[m.replay.cursor].time } else { 0 };
+    format!(
+        "{{\"ok\":true,\"state\":\"{}\",\"tf\":\"{}\",\"cursor\":{},\"len\":{},\"speed\":{},\"time\":{}}}",
+        m.replay.state.label(), tf_label(m.replay_tf), m.replay.cursor, bars.len(), m.replay.speed, time
+    )
+}
+
+fn handle_replay(stream: &mut TcpStream, st: &mut AppState, query: &str, is_post: bool) {
+    let sym = http::param_u64(query, "symbol", 1) as u32;
+    let idx = match st.market_index(sym) {
+        Some(i) => i,
+        None => return http::write_error(stream, "404 Not Found", "Unknown symbol"),
+    };
+    if is_post {
+        let action = http::query_param(query, "action").unwrap_or(String::new());
+        let m = &mut st.markets[idx];
+        match action.as_str() {
+            "start" => {
+                let tf = match http::query_param(query, "tf") {
+                    Some(v) => tf_from_label(&v).unwrap_or(Timeframe::M1),
+                    None => Timeframe::M1,
+                };
+                let len = bars_for(m, tf, None).len();
+                m.replay_tf = tf;
+                m.replay.len = len;
+                let start = http::param_u64(query, "index", if len > 100 { (len - 100) as u64 } else { 0 }) as usize;
+                m.replay.start(start);
+            }
+            "play" => m.replay.play(),
+            "pause" => m.replay.pause(),
+            "step" => {
+                if m.replay.state == ReplayState::Playing {
+                    m.replay.pause();
+                }
+                m.replay.step();
+            }
+            "speed" => m.replay.set_speed(http::param_u64(query, "value", 1) as u32),
+            "seek" => {
+                let i = http::param_u64(query, "index", 0) as usize;
+                m.replay.seek(i);
+            }
+            "stop" => {
+                let len = bars_for(m, m.replay_tf, None).len();
+                m.replay.len = len;
+                m.replay.stop();
+            }
+            _ => return http::write_error(stream, "400 Bad Request", "Unknown replay action"),
+        }
+    }
+    http::write_json(stream, &replay_json(&st.markets[idx]));
+}
+
+fn handle_stream(mut stream: TcpStream, shared: Arc<Mutex<AppState>>) {
+    if !http::start_event_stream(&mut stream) {
+        return;
+    }
+    let mut last_seq: u64 = {
+        let guard = shared.lock();
+        guard.next_seq - 1
+    };
+    loop {
+        let payload = {
+            let guard = shared.lock();
+            let st: &AppState = &*guard;
+            let mut s = String::with_capacity(1024);
+            s.push_str("{\"t\":");
+            s.push_str(&now_ms().to_string());
+            s.push_str(",\"quotes\":[");
+            let mut i: usize = 0;
+            while i < st.markets.len() {
+                if i > 0 { s.push(','); }
+                let m = &st.markets[i];
+                let (bid, ask) = quote(m);
+                s.push_str(&format!(
+                    "{{\"id\":{},\"last\":{:.6},\"bid\":{:.6},\"ask\":{:.6},\"change24h\":{:.4},\"replay\":\"{}\"}}",
+                    m.instrument.id, m.last_price, bid, ask, change_24h(m), m.replay.state.label()
+                ));
+                i += 1;
+            }
+            s.push_str("],\"account\":");
+            s.push_str(&json::encode_snapshot(&st.engine.account_snapshot()));
+            s.push_str(",\"events\":[");
+            let mut first = true;
+            let mut j: usize = 0;
+            while j < st.events.len() {
+                if st.events[j].seq > last_seq {
+                    if !first { s.push(','); }
+                    first = false;
+                    s.push_str(&st.events[j].json);
+                    last_seq = st.events[j].seq;
+                }
+                j += 1;
+            }
+            s.push_str("]}");
+            s
+        };
+        if !http::send_event(&mut stream, &payload) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(TICK_MS));
+    }
+}
+
+fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<AppState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let req = match http::read_http_request(&mut stream) {
+        Some(r) => r,
+        None => return,
+    };
+    let is_get = req.method == "GET" || req.method == "HEAD";
+    let is_post = req.method == "POST";
+    let path = req.path.as_str();
+    let q = req.query.as_str();
+
+    if is_get && (path == "/" || path == "/index.html") {
+        return http::write_response(&mut stream, "200 OK", "text/html; charset=utf-8", TERMINAL_HTML);
+    }
+    if is_get && path == "/api/stream" {
+        return handle_stream(stream, shared);
+    }
+    if is_get && path == "/api/health" {
+        return http::write_json(&mut stream, "{\"ok\":true,\"name\":\"opentick\"}");
+    }
+
+    let mut guard = shared.lock();
+    let st: &mut AppState = &mut *guard;
+    match (is_get, is_post, path) {
+        (true, _, "/api/instruments") => handle_instruments(&mut stream, st),
+        (true, _, "/api/candles") => handle_candles(&mut stream, st, q),
+        (true, _, "/api/dom") => handle_dom(&mut stream, st, q),
+        (true, _, "/api/account") => handle_account(&mut stream, st),
+        (true, _, "/api/alerts") => handle_alert_list(&mut stream, st, q),
+        (true, _, "/api/replay") => handle_replay(&mut stream, st, q, false),
+        (_, true, "/api/orders") => handle_place_order(&mut stream, st, q),
+        (_, true, "/api/orders/cancel") => {
+            let id = http::param_u64(q, "id", 0);
+            match st.engine.cancel_order(id) {
+                Ok(_) => http::write_json(&mut stream, "{\"ok\":true}"),
+                Err(e) => http::write_error(&mut stream, "404 Not Found", e.message()),
+            }
+        }
+        (_, true, "/api/positions/close") => {
+            let id = http::param_u64(q, "id", 0);
+            let qty = to_micro(http::param_f64(q, "qty", 0.0));
+            match st.engine.close_position(id, qty, now_ms()) {
+                Ok(c) => {
+                    let resp = format!("{{\"ok\":true,\"realizedPnl\":{:.2},\"fee\":{:.2}}}", json::micro(c.realized_pnl_micro), json::micro(c.fee_micro));
+                    http::write_json(&mut stream, &resp);
+                }
+                Err(e) => http::write_error(&mut stream, "400 Bad Request", e.message()),
+            }
+        }
+        (_, true, "/api/positions/modify") => {
+            let id = http::param_u64(q, "id", 0);
+            let sl = to_micro(http::param_f64(q, "sl", 0.0));
+            let tp = to_micro(http::param_f64(q, "tp", 0.0));
+            match st.engine.modify_position(id, sl, tp) {
+                Ok(_) => http::write_json(&mut stream, "{\"ok\":true}"),
+                Err(e) => http::write_error(&mut stream, "400 Bad Request", e.message()),
+            }
+        }
+        (_, true, "/api/account/reset") => {
+            st.engine.reset();
+            http::write_json(&mut stream, "{\"ok\":true}");
+        }
+        (_, true, "/api/alerts") => handle_alert_create(&mut stream, st, q),
+        (_, true, "/api/alerts/delete") => handle_alert_delete(&mut stream, st, q),
+        (_, true, "/api/replay") => handle_replay(&mut stream, st, q, true),
+        _ => http::write_error(&mut stream, "404 Not Found", "Not found"),
+    }
+}
+
+/// Moves every market one tick and applies it to the account, alerts and replays.
+fn tick(st: &mut AppState, t_ms: u64) {
+    let t_sec = t_ms / 1000;
+    let mut i: usize = 0;
+    while i < st.markets.len() {
+        let id = st.markets[i].instrument.id;
+        let prev = st.markets[i].last_price;
+        let price = st.provider.next_price(id, prev);
+        let volume = st.provider.next_tick_volume(id);
+        st.markets[i].minutes.ingest_tick(t_sec, price, volume);
+        st.markets[i].last_price = price;
+        trim_history(&mut st.markets[i]);
+
+        let closed = st.engine.mark(id, to_micro(price), t_ms);
+        let mut c: usize = 0;
+        while c < closed.len() {
+            let ev = format!("{{\"type\":\"close\",\"position\":{}}}", json::encode_closed(&closed[c]));
+            st.push_event(ev);
+            c += 1;
+        }
+
+        let fired = evaluate_line_alerts(&mut st.alerts, id, prev, price, t_sec);
+        let mut f: usize = 0;
+        while f < fired.len() {
+            let mut label = String::new();
+            let mut k: usize = 0;
+            while k < st.alerts.len() {
+                if st.alerts[k].id == fired[f].line_id {
+                    label = st.alerts[k].label.clone();
+                }
+                k += 1;
+            }
+            let ev = format!(
+                "{{\"type\":\"alert\",\"alertId\":{},\"symbolId\":{},\"linePrice\":{:.6},\"price\":{:.6},\"label\":\"{}\",\"t\":{}}}",
+                fired[f].line_id, id, fired[f].line_price, fired[f].price, json::escape(&label), fired[f].time_sec
+            );
+            st.push_event(ev);
+            f += 1;
+        }
+
+        st.markets[i].replay.tick();
+        i += 1;
+    }
+}
+
+/// Keeps the one-minute history to about 31 days: each whole day that falls out is
+/// folded into the daily history, so the daily chart stays continuous.
+fn trim_history(m: &mut Market) {
+    let n = m.minutes.bars.len();
+    if n <= HISTORY_MINUTES + 1_440 {
+        return;
+    }
+    let first_day = m.minutes.bars[0].time / 86_400;
+    let boundary = (first_day + 1) * 86_400;
+    let mut cut: usize = 0;
+    while cut < n && m.minutes.bars[cut].time < boundary {
+        cut += 1;
+    }
+    if cut == 0 || cut >= n {
+        return;
+    }
+    let old_day = resample(&m.minutes.bars[..cut], Timeframe::D1);
+    m.daily_old.extend_from_slice(&old_day);
+    m.minutes.bars = m.minutes.bars[cut..].to_vec();
+}
+
+fn main() {
+    let host = match std::env::var("OPENTICK_HOST") {
+        Ok(h) => h,
+        Err(_) => String::from("127.0.0.1"),
+    };
+    let port = match std::env::var("OPENTICK_PORT") {
+        Ok(p) => p,
+        Err(_) => String::from("8080"),
+    };
+    let addr = format!("{}:{}", host, port);
+
+    let shared = Arc::new(Mutex::new(init_state()));
+
+    let ticker_state = Arc::clone(&shared);
+    let _ticker = thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(TICK_MS));
+            let t_ms = now_ms();
+            let mut guard = ticker_state.lock();
+            tick(&mut *guard, t_ms);
+        }
+    });
+
+    let listener = match TcpListener::bind(addr.as_str()) {
+        Ok(l) => l,
+        Err(_) => {
+            eprintln!("opentick: could not listen on {} (is the port in use? set OPENTICK_PORT)", addr);
+            return;
+        }
+    };
+    println!("OpenTick is running: open http://{} in your browser", addr);
+
+    for conn in listener.incoming() {
+        if let Ok(stream) = conn {
+            let st = Arc::clone(&shared);
+            let _ = thread::spawn(move || handle_client(stream, st));
+        }
+    }
+}

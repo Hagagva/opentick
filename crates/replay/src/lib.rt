@@ -1,0 +1,113 @@
+//! Bar replay: hides the bars after a cursor and plays them back one at a time, with
+//! play, pause, step, seek and 1x, 2x, 5x or 10x speed, like a charting terminal's
+//! replay mode. The cursor never leaves the history.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ReplayState {
+    Off,
+    Paused,
+    Playing,
+}
+
+impl ReplayState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReplayState::Off => "off",
+            ReplayState::Paused => "paused",
+            ReplayState::Playing => "playing",
+        }
+    }
+}
+
+pub struct ReplayController {
+    pub symbol_id: u32,
+    pub state: ReplayState,
+    /// Index of the last visible bar.
+    pub cursor: usize,
+    /// Bars advanced per step: 1, 2, 5 or 10.
+    pub speed: u32,
+    pub len: usize,
+}
+
+impl ReplayController {
+    pub fn new(symbol_id: u32, len: usize) -> ReplayController {
+        ReplayController { symbol_id, state: ReplayState::Off, cursor: if len > 0 { len - 1 } else { 0 }, speed: 1, len }
+    }
+
+    /// History grew (a new live bar), so the replay can run further.
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len;
+        if self.state == ReplayState::Off {
+            self.cursor = if len > 0 { len - 1 } else { 0 };
+        }
+    }
+
+    /// Starts a replay at bar `index`, paused.
+    pub fn start(&mut self, index: usize) {
+        self.state = ReplayState::Paused;
+        self.seek(index);
+    }
+
+    pub fn stop(&mut self) {
+        self.state = ReplayState::Off;
+        self.cursor = if self.len > 0 { self.len - 1 } else { 0 };
+    }
+
+    pub fn play(&mut self) {
+        if self.state != ReplayState::Off {
+            self.state = ReplayState::Playing;
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if self.state != ReplayState::Off {
+            self.state = ReplayState::Paused;
+        }
+    }
+
+    /// Accepts 1, 2, 5 or 10; anything else keeps the current speed.
+    pub fn set_speed(&mut self, speed: u32) {
+        if speed == 1 || speed == 2 || speed == 5 || speed == 10 {
+            self.speed = speed;
+        }
+    }
+
+    pub fn seek(&mut self, index: usize) {
+        if self.len == 0 {
+            self.cursor = 0;
+        } else if index >= self.len {
+            self.cursor = self.len - 1;
+        } else {
+            self.cursor = index;
+        }
+    }
+
+    /// Moves forward `speed` bars. At the end of the history the replay pauses.
+    pub fn step(&mut self) {
+        if self.state == ReplayState::Off || self.len == 0 {
+            return;
+        }
+        let target = self.cursor + (self.speed as usize);
+        if target >= self.len - 1 {
+            self.cursor = self.len - 1;
+            self.state = ReplayState::Paused;
+        } else {
+            self.cursor = target;
+        }
+    }
+
+    /// Called on each clock tick: steps if playing.
+    pub fn tick(&mut self) {
+        if self.state == ReplayState::Playing {
+            self.step();
+        }
+    }
+
+    /// How many bars are visible, counting from the first.
+    pub fn visible(&self) -> usize {
+        if self.state == ReplayState::Off { self.len } else { self.cursor + 1 }
+    }
+}

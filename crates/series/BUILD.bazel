@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "opentick_series",
+    deps = [
+        "@rattle//library/std",
+        "//crates/types:opentick_types",
+    ],
+    visibility = ["//visibility:public"],
+)

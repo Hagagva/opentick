@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "conformance",
+    deps = [
+        "@rattle//library/std",
+        "//crates/types:opentick_types",
+        "//crates/series:opentick_series",
+        "//crates/indicators:opentick_indicators",
+        "//crates/geometry:opentick_geometry",
+        "//crates/dom:opentick_dom",
+        "//crates/engine:opentick_engine",
+        "//crates/replay:opentick_replay",
+        "//crates/adapters:opentick_adapters",
+    ],
+)
+
+rattle_test(
+    name = "conformance_test",
+    size = "small",
+    crate = ":conformance",
+)

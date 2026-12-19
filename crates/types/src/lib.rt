@@ -158,6 +158,7 @@ pub struct AccountSnapshot {
     pub free_margin_micro: i64,
     pub realized_pnl_micro: i64,
     pub unrealized_pnl_micro: i64,
+    pub fees_micro: i64,
 }
 
 /// Clamps a signed amount at zero, for free margin that must never show as negative.

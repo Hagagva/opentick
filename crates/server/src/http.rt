@@ -1,0 +1,168 @@
+//! A small HTTP/1.1 reader and writer: one request per connection.
+
+#![dialect(Rust)]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+}
+
+const MAX_HEADER_BYTES: usize = 16_384;
+
+/// Reads until the end of the headers. Parameters travel in the query string, so a
+/// body, if any, is ignored.
+pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut data: Vec<u8> = Vec::with_capacity(1024);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(k) => k,
+            Err(_) => return None,
+        };
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if contains_header_end(&data) || data.len() >= MAX_HEADER_BYTES {
+            break;
+        }
+    }
+    if data.len() == 0 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&data).into_owned();
+    let first_line = raw.split("\r\n").next()?;
+    let mut tokens = first_line.split_whitespace();
+    let method = String::from(tokens.next()?);
+    let target = tokens.next()?;
+    let mut pq = target.splitn(2, '?');
+    let path = String::from(pq.next().unwrap_or("/"));
+    let query = String::from(pq.next().unwrap_or(""));
+    Some(HttpRequest { method, path, query })
+}
+
+fn contains_header_end(data: &[u8]) -> bool {
+    let n = data.len();
+    if n < 4 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn hex_value(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some(c - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// Decodes `%XX` escapes and `+` as a space.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if c == b'%' && i + 2 < bytes.len() {
+            match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 3;
+                }
+                _ => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut kv = pair.splitn(2, '=');
+        if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+pub fn param_u64(query: &str, key: &str, default: u64) -> u64 {
+    match query_param(query, key) {
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => default,
+        },
+        None => default,
+    }
+}
+
+pub fn param_f64(query: &str, key: &str, default: f64) -> f64 {
+    match query_param(query, key) {
+        Some(v) => match v.trim().parse::<f64>() {
+            Ok(n) => {
+                if n.is_finite() { n } else { default }
+            }
+            Err(_) => default,
+        },
+        None => default,
+    }
+}
+
+pub fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+pub fn write_json(stream: &mut TcpStream, body: &str) {
+    write_response(stream, "200 OK", "application/json", body);
+}
+
+pub fn write_error(stream: &mut TcpStream, status: &str, message: &str) {
+    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", crate::json::escape(message));
+    write_response(stream, status, "application/json", &body);
+}
+
+/// Starts a Server-Sent Events stream. Returns false if the client has gone.
+pub fn start_event_stream(stream: &mut TcpStream) -> bool {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
+    stream.write_all(header.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+pub fn send_event(stream: &mut TcpStream, data: &str) -> bool {
+    let msg = format!("data: {}\n\n", data);
+    stream.write_all(msg.as_bytes()).is_ok() && stream.flush().is_ok()
+}

@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The OpenTick terminal: one optimized x86-64 Linux executable that serves the UI and
+# the API. The UI (src/assets/terminal.html) is compiled in with include_str!, since a
+# crate's files are the ones under src/.
+rattle_binary(
+    name = "opentick",
+    o3 = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/types:opentick_types",
+        "//crates/series:opentick_series",
+        "//crates/indicators:opentick_indicators",
+        "//crates/geometry:opentick_geometry",
+        "//crates/dom:opentick_dom",
+        "//crates/engine:opentick_engine",
+        "//crates/replay:opentick_replay",
+        "//crates/adapters:opentick_adapters",
+    ],
+)
