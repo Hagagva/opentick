@@ -14,6 +14,9 @@
   const FEE_BPS = 4;
   const LEVERAGE = 10;
   const HISTORY_LIMIT = 500;
+  // The same limits as the Rattle engine and server.
+  const MAX_PENDING_ORDERS = 200, MAX_POSITIONS = 200, MAX_ALERTS = 200, MAINTENANCE_DIVISOR = 2;
+  const MAX_INPUT_VALUE = 1e9;
   const TF_SECS = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
 
   // ---------- series ----------
@@ -200,6 +203,8 @@
     OrderNotFound: 'Order not found',
     PositionNotFound: 'Position not found',
     NoMarketPrice: 'No market price yet for this symbol',
+    TooManyOrders: 'Too many pending orders (the limit is 200)',
+    TooManyPositions: 'Too many open positions (the limit is 200)',
   };
   class EngineError extends Error {}
 
@@ -213,10 +218,12 @@
   const pushBounded = (list, x) => { if (list.length >= HISTORY_LIMIT) list.shift(); list.push(x); };
 
   class PaperEngine {
-    constructor() { this.lastPrices = new Map(); this.nextId = 1; this.reset(); }
+    constructor() { this.lastPrices = new Map(); this.nextId = 1; this.rejectedTotal = 0; this.reset(); }
     reset() {
       this.balance = INITIAL_EQUITY_MICRO; this.realized = 0; this.fees = 0;
       this.orders = []; this.positions = []; this.fills = []; this.closed = [];
+      // Pending orders that could not be filled when their price came (not enough margin then).
+      this.rejected = [];
     }
     allocId() { return this.nextId++; }
     lastPrice(sym) { return this.lastPrices.get(sym); }
@@ -231,6 +238,7 @@
     }
     placeOrder(sym, side, kind, qty, limit, stop, sl, tp, now) {
       if (!(qty > 0)) throw new EngineError(ERR.InvalidQuantity);
+      if (this.positions.length >= MAX_POSITIONS) throw new EngineError(ERR.TooManyPositions);
       const last = this.lastPrice(sym);
       if (!(last > 0)) throw new EngineError(ERR.NoMarketPrice);
       let ref;
@@ -241,11 +249,14 @@
       if (!protectiveOk(side, ref, sl, tp)) throw new EngineError(ERR.InvalidPrice);
       const req = Math.trunc(notional(ref, qty) / LEVERAGE);
       if (req + feeMicro(notional(ref, qty)) > this.snapshot().freeMargin) throw new EngineError(ERR.InsufficientMargin);
-      const order = { id: this.allocId(), symbolId: sym, side, kind, status: 'PENDING', qty, limit, stop, sl, tp, reserved: req, createdMs: now };
-      if (order.kind === 'STOP' || order.kind === 'STOP_LIMIT') {
-        if (stopReached(side, stop, last)) order.kind = order.kind === 'STOP' ? 'MARKET' : 'LIMIT';
-      }
-      const fillsNow = order.kind === 'MARKET' || (order.kind === 'LIMIT' && limitReached(side, limit, last));
+      // Stop and Stop-Limit orders whose stop the market has already reached.
+      const stopHit = (kind === 'STOP' || kind === 'STOP_LIMIT') && stopReached(side, stop, last);
+      const fillsNow = kind === 'MARKET' || (kind === 'LIMIT' && limitReached(side, limit, last))
+        || (kind === 'STOP' && stopHit) || (kind === 'STOP_LIMIT' && stopHit && limitReached(side, limit, last));
+      if (!fillsNow && this.orders.length >= MAX_PENDING_ORDERS) throw new EngineError(ERR.TooManyOrders);
+      // A Stop-Limit keeps its kind; `triggered` says its stop has been hit.
+      const order = { id: this.allocId(), symbolId: sym, side, kind, status: 'PENDING', triggered: kind === 'STOP_LIMIT' && stopHit,
+                      qty, limit, stop, sl, tp, reserved: req, createdMs: now };
       if (fillsNow) { order.status = 'FILLED'; order.reserved = 0; this.executeFill(order, last, now); }
       else this.orders.push(order);
       return order;
@@ -273,7 +284,8 @@
         this.positions[idx] = { ...pos, qty: rem, margin: Number((big(pos.margin) * big(rem)) / big(pos.qty)), pnl: pnlMicro(pos.side, pos.entry, exit, rem) };
       }
       pushBounded(this.fills, { id: this.allocId(), orderId: 0, symbolId: pos.symbolId, side: pos.side === 'LONG' ? 'SHORT' : 'LONG', qty: cq, price: exit, fee, ms: now });
-      const closed = { id: pos.id, symbolId: pos.symbolId, side: pos.side, qty: cq, entry: pos.entry, exit, pnl, fee, reason, ms: now };
+      const closed = { id: pos.id, symbolId: pos.symbolId, side: pos.side, qty: cq, entry: pos.entry, exit, pnl, fee, reason,
+                       partial: cq < pos.qty, remaining: pos.qty - cq, ms: now };
       pushBounded(this.closed, closed);
       return closed;
     }
@@ -288,14 +300,33 @@
       if (i < 0) throw new EngineError(ERR.OrderNotFound);
       const o = this.orders.splice(i, 1)[0]; o.status = 'CANCELLED'; return o;
     }
+    maintenanceMargin() {
+      let used = 0;
+      for (const p of this.positions) used += p.margin;
+      return Math.trunc(used / MAINTENANCE_DIVISOR);
+    }
     mark(sym, price, now) {
       this.setLastPrice(sym, price);
+      // 0. Value this symbol's positions at the new price first, so the margin check for
+      //    fills below sees the account as it stands at this price.
+      for (const p of this.positions) if (p.symbolId === sym) { p.mark = price; p.pnl = pnlMicro(p.side, p.entry, price, p.qty); }
+      // 1. Pending orders. A Stop-Limit whose stop is hit is marked triggered and rests as a limit.
       for (let i = 0; i < this.orders.length;) {
         const o = this.orders[i];
         if (o.symbolId !== sym) { i++; continue; }
-        if (o.kind === 'STOP_LIMIT' && stopReached(o.side, o.stop, price)) o.kind = 'LIMIT';
-        const trig = o.kind === 'LIMIT' ? limitReached(o.side, o.limit, price) : o.kind === 'STOP' ? stopReached(o.side, o.stop, price) : false;
-        if (trig) { this.orders.splice(i, 1); o.status = 'FILLED'; o.reserved = 0; this.executeFill(o, price, now); continue; }
+        if (o.kind === 'STOP_LIMIT' && !o.triggered && stopReached(o.side, o.stop, price)) o.triggered = true;
+        const trig = o.kind === 'LIMIT' ? limitReached(o.side, o.limit, price)
+          : o.kind === 'STOP' ? stopReached(o.side, o.stop, price)
+          : o.kind === 'STOP_LIMIT' ? o.triggered && limitReached(o.side, o.limit, price) : false;
+        if (trig) {
+          this.orders.splice(i, 1); o.reserved = 0;
+          // The reservation is released; check the margin the fill needs at this price.
+          const n = notional(price, o.qty), needed = Math.trunc(n / LEVERAGE) + feeMicro(n);
+          if (needed > this.snapshot().freeMargin || this.positions.length >= MAX_POSITIONS) {
+            o.status = 'REJECTED'; pushBounded(this.rejected, o); this.rejectedTotal++;
+          } else { o.status = 'FILLED'; this.executeFill(o, price, now); }
+          continue;
+        }
         i++;
       }
       const toClose = [];
@@ -306,7 +337,16 @@
         const hitTp = p.tp > 0 && (p.side === 'LONG' ? price >= p.tp : price <= p.tp);
         if (hitSl) toClose.push([p.id, 'STOP_LOSS']); else if (hitTp) toClose.push([p.id, 'TAKE_PROFIT']);
       }
-      return toClose.map(([id, r]) => this.closePosition(id, 0, now, r));
+      const closed = toClose.map(([id, r]) => this.closePosition(id, 0, now, r));
+      // 3. Liquidation: while equity is below the maintenance margin, close the biggest loser.
+      for (let rounds = 0; this.positions.length && rounds <= MAX_POSITIONS; rounds++) {
+        const maint = this.maintenanceMargin();
+        if (maint <= 0 || this.snapshot().equity >= maint) break;
+        let worst = this.positions[0];
+        for (const p of this.positions) if (p.pnl < worst.pnl) worst = p;
+        closed.push(this.closePosition(worst.id, 0, now, 'LIQUIDATION'));
+      }
+      return closed;
     }
   }
 
@@ -428,6 +468,32 @@
   const HISTORY_MINUTES = 30 * 1440;
   const DAILY_DAYS = 700;
 
+  // ---------- request checks shared by the in-browser backends (the same rules as the server) ----------
+  const KINDS = ['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'];
+  // An amount from a request: 0 when absent; otherwise a finite number from 0 to 1e9.
+  function amount(key, v) {
+    if (v === undefined || v === null || v === '') return 0;
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new EngineError(`Parameter '${key}' must be a number`);
+    if (n < 0 || n > MAX_INPUT_VALUE) throw new EngineError(`Parameter '${key}' must be a number from 0 to 1000000000`);
+    return n;
+  }
+  function parseSide(v) {
+    if (v === undefined || v === null || v === '') throw new EngineError("Parameter 'side' is required (LONG or SHORT)");
+    const u = String(v).toUpperCase();
+    if (u === 'LONG' || u === 'BUY') return 'LONG';
+    if (u === 'SHORT' || u === 'SELL') return 'SHORT';
+    throw new EngineError("Parameter 'side' must be LONG, SHORT, BUY or SELL");
+  }
+  // A price in micro-units (0 means not set) must sit on the instrument's tick grid.
+  const onTick = (pMicro, tickMicro) => pMicro === 0 || !(tickMicro > 0) || pMicro % tickMicro === 0;
+  const tickError = (tick) => `Prices must be multiples of the tick size ${tick}`;
+  const orderOut = (o) => ({ id: o.id, symbolId: o.symbolId, side: o.side, kind: o.kind, status: o.status, triggered: !!o.triggered,
+    qty: fromMicro(o.qty), limit: fromMicro(o.limit), stop: fromMicro(o.stop), sl: fromMicro(o.sl), tp: fromMicro(o.tp),
+    reserved: fromMicro(o.reserved), createdMs: o.createdMs });
+  const closedOut = (c) => ({ ...c, qty: fromMicro(c.qty), entry: fromMicro(c.entry), exit: fromMicro(c.exit), pnl: fromMicro(c.pnl),
+    fee: fromMicro(c.fee), remaining: fromMicro(c.remaining || 0), partial: !!c.partial });
+
   class LocalBackend {
     constructor(opts = {}) {
       this.kind = 'local';
@@ -439,9 +505,9 @@
         const dailyOld = dailyHistory(inst.id, DAILY_DAYS, minutes[0].t, minutes[0].o);
         const last = minutes[minutes.length - 1].c;
         this.engine.setLastPrice(inst.id, toMicro(last));
-        return { inst, minutes, dailyOld, last, replay: new Replay(minutes.length) };
+        return { inst, minutes, dailyOld, last, replay: new Replay(minutes.length), replayTime: 0 };
       });
-      this.alerts = []; this.nextAlertId = 1; this.events = []; this.seq = 1; this.listeners = [];
+      this.alerts = []; this.nextAlertId = 1; this.events = []; this.seq = 1; this.listeners = []; this.seenRejected = 0;
       if (opts.autoTick !== false) this.timer = setInterval(() => this.tick(Date.now()), 500);
     }
     market(sym) { const m = this.markets.find((x) => x.inst.id === sym); if (!m) throw new EngineError('Unknown symbol'); return m; }
@@ -504,28 +570,50 @@
                    unrealizedPnl: M(s.unrealizedPnl), realizedPnl: M(s.realizedPnl), fees: M(s.fees) },
         positions: e.positions.map((p) => ({ id: p.id, symbolId: p.symbolId, side: p.side, qty: M(p.qty), entry: M(p.entry), mark: M(p.mark),
                                              sl: M(p.sl), tp: M(p.tp), margin: M(p.margin), pnl: M(p.pnl), openedMs: p.openedMs })),
-        orders: e.orders.map((o) => ({ id: o.id, symbolId: o.symbolId, side: o.side, kind: o.kind, qty: M(o.qty), limit: M(o.limit), stop: M(o.stop),
-                                       sl: M(o.sl), tp: M(o.tp), reserved: M(o.reserved), createdMs: o.createdMs })),
+        orders: e.orders.map(orderOut),
         fills: e.fills.slice(-100).reverse().map((f) => ({ ...f, qty: M(f.qty), price: M(f.price), fee: M(f.fee) })),
-        closed: e.closed.slice(-100).reverse().map((c) => ({ ...c, qty: M(c.qty), entry: M(c.entry), exit: M(c.exit), pnl: M(c.pnl), fee: M(c.fee) })),
+        closed: e.closed.slice(-100).reverse().map(closedOut),
+        rejected: e.rejected.slice(-100).reverse().map(orderOut),
       };
     }
     async placeOrder(q) {
-      this.market(q.symbol);
-      const side = q.side === 'SHORT' || q.side === 'SELL' ? 'SHORT' : 'LONG';
-      const kind = q.kind || 'MARKET';
-      if (!['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'].includes(kind)) throw new EngineError('Unknown order kind');
-      const o = this.engine.placeOrder(q.symbol, side, kind, toMicro(q.qty || 0), toMicro(q.price || 0), toMicro(q.stop || 0), toMicro(q.sl || 0), toMicro(q.tp || 0), Date.now());
+      const m = this.market(q.symbol);
+      const side = parseSide(q.side);
+      const kind = String(q.kind || 'MARKET').toUpperCase();
+      if (!KINDS.includes(kind)) throw new EngineError("Parameter 'kind' must be MARKET, LIMIT, STOP or STOP_LIMIT");
+      if (q.qty === undefined || q.qty === null || q.qty === '') throw new EngineError("Parameter 'qty' is required");
+      const qty = toMicro(amount('qty', q.qty));
+      if (!(qty > 0)) throw new EngineError(ERR.InvalidQuantity);
+      const [price, stop, sl, tp] = ['price', 'stop', 'sl', 'tp'].map((k) => toMicro(amount(k, q[k])));
+      const tick = toMicro(m.inst.tick);
+      if (![price, stop, sl, tp].every((p) => onTick(p, tick))) throw new EngineError(tickError(m.inst.tick));
+      const o = this.engine.placeOrder(q.symbol, side, kind, qty, price, stop, sl, tp, Date.now());
       return { ok: true, orderId: o.id, filled: o.status === 'FILLED' };
     }
     async cancelOrder(id) { this.engine.cancelOrder(id); return { ok: true }; }
-    async closePosition(id, qty = 0) { const c = this.engine.closePosition(id, toMicro(qty), Date.now()); return { ok: true, realizedPnl: fromMicro(c.pnl), fee: fromMicro(c.fee) }; }
-    async modifyPosition(id, sl, tp) { this.engine.modifyPosition(id, toMicro(sl || 0), toMicro(tp || 0)); return { ok: true }; }
-    async resetAccount() { this.engine.reset(); return { ok: true }; }
+    // No qty closes the whole position; a qty must be a positive amount.
+    async closePosition(id, qty) {
+      let q = 0;
+      if (qty !== undefined && qty !== null) {
+        q = toMicro(amount('qty', qty));
+        if (!(q > 0)) throw new EngineError("Parameter 'qty' must be greater than zero; leave it out to close the whole position");
+      }
+      const c = this.engine.closePosition(id, q, Date.now());
+      return { ok: true, realizedPnl: fromMicro(c.pnl), fee: fromMicro(c.fee), partial: c.partial };
+    }
+    async modifyPosition(id, sl, tp) {
+      const slM = toMicro(amount('sl', sl)), tpM = toMicro(amount('tp', tp));
+      const p = this.engine.positions.find((x) => x.id === id);
+      if (p) { const inst = this.market(p.symbolId).inst; if (!onTick(slM, toMicro(inst.tick)) || !onTick(tpM, toMicro(inst.tick))) throw new EngineError(tickError(inst.tick)); }
+      this.engine.modifyPosition(id, slM, tpM); return { ok: true };
+    }
+    async resetAccount() { this.engine.reset(); this.seenRejected = this.engine.rejectedTotal; return { ok: true }; }
     async alertsList(sym) { return this.alerts.filter((a) => !sym || a.symbolId === sym).map(({ last, ...a }) => a); }
     async createAlert(q) {
       this.market(q.symbol);
-      if (!(q.p1 > 0)) throw new EngineError('Alert price must be positive');
+      if (!(amount('p1', q.p1) > 0)) throw new EngineError("Parameter 'p1' must be a positive price");
+      if (q.p2 !== undefined && q.p2 !== null && !(amount('p2', q.p2) > 0)) throw new EngineError("Parameter 'p2' must be a positive price");
+      if (this.alerts.length >= MAX_ALERTS) throw new EngineError('Too many alerts (the limit is 200); delete some first');
       const kind = ['trendline', 'ray', 'extended'].includes(q.kind) ? q.kind : 'horizontal';
       if (kind !== 'horizontal' && q.t1 === q.t2) throw new EngineError('A sloped alert needs two different times');
       const label = String(q.label || '').slice(0, 80);
@@ -542,7 +630,24 @@
     replayJson(m) {
       const bars = this.barsFor(m, m.replay.tf, null);
       return { ok: true, state: m.replay.state, tf: m.replay.tf, cursor: m.replay.cursor, len: bars.length, speed: m.replay.speed,
-               time: bars[m.replay.cursor] ? bars[m.replay.cursor].t : 0 };
+               time: bars[m.replay.cursor] ? bars[m.replay.cursor].t : 0, chartOnly: true };
+    }
+    // Records the time of the replay's current bar after a replay request moved the cursor.
+    rememberReplayTime(m) {
+      const bars = this.barsFor(m, m.replay.tf, null);
+      if (bars.length) m.replayTime = bars[Math.min(m.replay.cursor, bars.length - 1)].t;
+    }
+    // Moves a running replay one clock tick. The history may have grown, been trimmed or
+    // been refreshed since the last tick, so the length is set again and the cursor found
+    // again from the time of the bar it was on (the first remaining bar if that one is gone).
+    advanceReplay(m) {
+      const r = m.replay;
+      if (r.state === 'off') return;
+      const bars = this.barsFor(m, r.tf, null);
+      r.len = bars.length;
+      r.seek(Math.max(0, findBarIndex(bars, m.replayTime)));
+      r.tick();
+      if (bars.length) m.replayTime = bars[Math.min(r.cursor, bars.length - 1)].t;
     }
     async replay(sym) { return this.replayJson(this.market(sym)); }
     async replayAction(q) {
@@ -561,6 +666,7 @@
         case 'stop': r.len = this.barsFor(m, r.tf, null).length; r.stop(); break;
         default: throw new EngineError('Unknown replay action');
       }
+      this.rememberReplayTime(m);
       return this.replayJson(m);
     }
     pushEvent(e) { this.events.push({ seq: this.seq++, ...e }); if (this.events.length > 200) this.events.shift(); }
@@ -579,21 +685,34 @@
         if (cut > 0 && cut < m.minutes.length) { m.dailyOld.push(...resample(m.minutes.slice(0, cut), 86400)); m.minutes = m.minutes.slice(cut); }
       }
     }
+    // Whether this market's prices can be trusted right now (the live backend says no while its feed is stale).
+    feedOk() { return true; }
     tick(tMs) {
       const tSec = Math.floor(tMs / 1000);
       const newEvents = [];
       for (const m of this.markets) {
+        if (!this.feedOk(m)) continue;
         // prev is the price at the last tick: a live stream can move m.last in between
         const id = m.inst.id, prev = m.tickPrice ?? m.last;
         const { price, vol } = this.nextPrice(m);
-        this.ingest(m, tSec, price, vol);
+        // A price that is not a finite, positive number never reaches the candles or the account.
+        if (!(Number.isFinite(price) && price > 0)) continue;
+        this.ingest(m, tSec, price, Number.isFinite(vol) && vol > 0 ? vol : 0);
         m.last = price; m.tickPrice = price;
         for (const c of this.engine.mark(id, toMicro(price), tMs)) {
-          const e = { type: 'close', position: { ...c, qty: fromMicro(c.qty), entry: fromMicro(c.entry), exit: fromMicro(c.exit), pnl: fromMicro(c.pnl), fee: fromMicro(c.fee) } };
+          const e = { type: 'close', position: closedOut(c) };
           this.pushEvent(e); newEvents.push(e);
         }
         for (const f of evaluateAlerts(this.alerts, id, prev, price, tSec)) { const e = { type: 'alert', ...f }; this.pushEvent(e); newEvents.push(e); }
-        m.replay.tick();
+        this.advanceReplay(m);
+      }
+      // Pending orders the engine rejected at fill time.
+      const eng = this.engine;
+      if (eng.rejectedTotal > this.seenRejected) {
+        for (const o of eng.rejected.slice(-(eng.rejectedTotal - this.seenRejected))) {
+          const e = { type: 'rejected', order: orderOut(o) }; this.pushEvent(e); newEvents.push(e);
+        }
+        this.seenRejected = eng.rejectedTotal;
       }
       const s = this.engine.snapshot();
       const payload = {
@@ -603,6 +722,7 @@
                    unrealizedPnl: fromMicro(s.unrealizedPnl), realizedPnl: fromMicro(s.realizedPnl), fees: fromMicro(s.fees) },
         events: newEvents,
       };
+      if (this.feedStatus) payload.feed = this.feedStatus();
       for (const l of this.listeners) l(payload);
     }
     subscribe(cb) { this.listeners.push(cb); return () => { this.listeners = this.listeners.filter((x) => x !== cb); }; }
@@ -621,6 +741,9 @@
   const LIVE_TICKS = { 1: 0.01, 2: 0.01, 3: 0.01, 4: 0.0001 };
   const KLINE_LIMIT = 1000;
   const REFRESH_MS = 60000;
+  // With no message for this long the stream counts as stale: prices stop moving the
+  // account and alerts, and the socket is reopened.
+  const STALE_MS = 15000;
 
   // Adds a tick to candles that may not start on epoch-aligned buckets (Binance weeks start on Monday).
   function ingestAligned(bars, step, tSec, price, vol) {
@@ -646,6 +769,7 @@
       this.WS = opts.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
       this.cache = new Map(); this.inflight = new Map();
       this.book = {}; this.change = {}; this.vol = {}; this.lastTrade = {}; this.bookCache = {};
+      this.lastTradeId = {}; this.lastBookId = {}; this.stale = false; this.lastMsg = 0;
       for (const m of this.markets) {
         const id = m.inst.id;
         m.inst = { ...m.inst, symbol: LIVE_PAIRS[id], quote: 'USDT', tick: LIVE_TICKS[id] };
@@ -684,9 +808,25 @@
           const bk = books.find((x) => x.symbol === m.pair); if (bk) this.book[m.inst.id] = { bid: +bk.bidPrice, ask: +bk.askPrice };
         }
       } catch (_) { /* 24h change and best bid/ask arrive with the stream too */ }
+      this.lastMsg = Date.now();
       this.openStream();
       this.timer = setInterval(() => this.tick(Date.now()), 500);
+      this.watchdog = setInterval(() => this.checkFeed(Date.now()), 5000);
     }
+    // Marks the feed stale and reopens the socket when Binance has gone quiet.
+    checkFeed(nowMs) {
+      if (this.closed || !this.WS || nowMs - this.lastMsg <= STALE_MS) return;
+      this.stale = true;
+      // A socket opened less than STALE_MS ago gets time to connect before it is replaced.
+      if (nowMs - this.openedAt <= STALE_MS) return;
+      const ws = this.ws;
+      this.ws = null;
+      if (ws) { ws.onclose = null; try { ws.close(); } catch (_) { /* closing anyway */ } }
+      clearTimeout(this.reconnect);
+      this.openStream();
+    }
+    feedOk() { return !this.stale; }
+    feedStatus() { return this.stale ? 'stale' : 'live'; }
     // Fetches (or refreshes after a minute) Binance candles for one symbol and timeframe.
     ensure(m, tf, force = false, timeoutMs = 8000) {
       const key = `${m.inst.id}|${tf}`, have = this.cache.get(key);
@@ -738,16 +878,39 @@
       const streams = this.markets.map((m) => { const s = m.pair.toLowerCase(); return `${s}@aggTrade/${s}@bookTicker/${s}@miniTicker`; }).join('/');
       const ws = new this.WS(BINANCE_WS + streams);
       this.ws = ws;
+      this.openedAt = Date.now();
+      const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : NaN; };
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         let msg; try { msg = JSON.parse(ev.data); } catch (_) { return; }
         const d = msg && msg.data; if (!d || !d.s) return;
         const m = this.markets.find((x) => x.pair === d.s); if (!m) return;
+        this.lastMsg = Date.now();
+        if (this.stale) {
+          // Back after a gap: refetch candles on the next request so the missing bars fill in.
+          this.stale = false;
+          for (const c of this.cache.values()) c.at = 0;
+        }
         const id = m.inst.id;
-        if (d.e === 'aggTrade') { m.last = +d.p; this.vol[id] += +d.q; this.lastTrade[id] = Date.now(); }
-        else if (d.e === '24hrMiniTicker') { const o = +d.o; if (o > 0) this.change[id] = ((+d.c - o) / o) * 100; if (!this.lastTrade[id]) m.last = +d.c; }
-        else if (d.b !== undefined && d.a !== undefined) this.book[id] = { bid: +d.b, ask: +d.a };
+        if (d.e === 'aggTrade') {
+          // Trades arrive in id order; a repeated or older one (after a reconnect) is skipped.
+          const tid = d.a === undefined ? NaN : num(d.a);
+          if (Number.isFinite(tid)) { if (this.lastTradeId[id] !== undefined && tid <= this.lastTradeId[id]) return; this.lastTradeId[id] = tid; }
+          const p = num(d.p), q = num(d.q);
+          if (!(p > 0)) return;
+          m.last = p; if (q > 0) this.vol[id] += q; this.lastTrade[id] = Date.now();
+        } else if (d.e === '24hrMiniTicker') {
+          const o = num(d.o), c = num(d.c);
+          if (o > 0 && c > 0) this.change[id] = ((c - o) / o) * 100;
+          if (!this.lastTrade[id] && c > 0) m.last = c;
+        } else if (d.b !== undefined && d.a !== undefined) {
+          const u = d.u === undefined ? NaN : num(d.u);
+          if (Number.isFinite(u)) { if (this.lastBookId[id] !== undefined && u <= this.lastBookId[id]) return; this.lastBookId[id] = u; }
+          const b = num(d.b), a = num(d.a);
+          if (b > 0 && a > 0) this.book[id] = { bid: b, ask: a };
+        }
       };
-      ws.onclose = () => { if (!this.closed) this.reconnect = setTimeout(() => this.openStream(), 3000); };
+      ws.onclose = () => { if (!this.closed && this.ws === ws) this.reconnect = setTimeout(() => this.openStream(), 3000); };
       ws.onerror = () => { try { ws.close(); } catch (_) { /* closing anyway */ } };
     }
     nextPrice(m) {
@@ -763,20 +926,26 @@
     }
     close() {
       this.closed = true;
-      clearInterval(this.timer); clearTimeout(this.reconnect);
+      clearInterval(this.timer); clearInterval(this.watchdog); clearTimeout(this.reconnect);
       if (this.ws) try { this.ws.close(); } catch (_) { /* already closed */ }
     }
   }
 
   // ---------- the remote backend: talks to the native OpenTick server ----------
+  // A server started with OPENTICK_TOKEN needs its token: open the page with ?token=...
+  const pageToken = () => { try { return new URLSearchParams(location.search).get('token') || ''; } catch (_) { return ''; } };
   class RemoteBackend {
-    constructor(base = '') { this.kind = 'server'; this.base = base; }
+    constructor(base = '', token = pageToken()) { this.kind = 'server'; this.base = base; this.token = token; }
     async get(path, params) { return this.call('GET', path, params); }
     async post(path, params) { return this.call('POST', path, params); }
     async call(method, path, params = {}) {
       const qs = new URLSearchParams();
       for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-      const res = await fetch(`${this.base}${path}${qs.toString() ? '?' + qs : ''}`, { method });
+      // X-OpenTick marks the request as coming from the OpenTick page: the server refuses
+      // POSTs without it, which a cross-site page cannot send without the server's consent.
+      const headers = { 'X-OpenTick': '1' };
+      if (this.token) headers['X-OpenTick-Token'] = this.token;
+      const res = await fetch(`${this.base}${path}${qs.toString() ? '?' + qs : ''}`, { method, headers });
       const body = await res.json();
       if (!res.ok || body.ok === false) throw new EngineError(body.error || `HTTP ${res.status}`);
       return body;
@@ -787,7 +956,7 @@
     account() { return this.get('/api/account'); }
     placeOrder(q) { return this.post('/api/orders', q); }
     cancelOrder(id) { return this.post('/api/orders/cancel', { id }); }
-    closePosition(id, qty = 0) { return this.post('/api/positions/close', { id, qty }); }
+    closePosition(id, qty) { return this.post('/api/positions/close', qty > 0 ? { id, qty } : { id }); }
     modifyPosition(id, sl, tp) { return this.post('/api/positions/modify', { id, sl, tp }); }
     resetAccount() { return this.post('/api/account/reset'); }
     alertsList(symbol) { return this.get('/api/alerts', { symbol }); }
@@ -796,7 +965,7 @@
     replay(symbol) { return this.get('/api/replay', { symbol }); }
     replayAction(q) { return this.post('/api/replay', q); }
     subscribe(cb) {
-      const es = new EventSource(`${this.base}/api/stream`);
+      const es = new EventSource(`${this.base}/api/stream${this.token ? '?token=' + encodeURIComponent(this.token) : ''}`);
       es.onmessage = (ev) => { try { cb(JSON.parse(ev.data)); } catch (_) { /* ignore a malformed frame */ } };
       return () => es.close();
     }

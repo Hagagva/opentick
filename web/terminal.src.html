@@ -193,7 +193,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
     <div class="hint" id="hint"></div>
     <div class="maker" id="maker"><i class="pfp pfp-lg" role="img" aria-label="RitOnchain"></i><div><b>OpenTick is built by @RitOnchain</b><span class="muted">Open source, written in Anthropic's Rattle. Follow for more tools like this.</span></div>
       <a class="follow" href="https://x.com/intent/follow?screen_name=RitOnchain" target="_blank" rel="noopener">Follow <svg viewBox="0 0 24 24"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a><button class="x" id="makerX" title="Close">✕</button></div>
-    <div class="replay-bar" id="replayBar">
+    <div class="replay-bar" id="replayBar" title="Replay moves the chart only: orders, positions and alerts keep using the current prices.">
       <span class="muted" id="rpLabel" style="margin-right:6px">Replay</span>
       <button id="rpPlay" title="Play / pause">▶</button>
       <button id="rpStep" title="Step forward">⏭</button>
@@ -291,6 +291,9 @@ const decimals = (tick) => Math.max(2, Math.min(6, Math.round(-Math.log10(tick |
 const fp = (v, d = decimals(inst().tick)) => (v == null || !isFinite(v) ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
 const fm = (v) => (v == null || !isFinite(v) ? '—' : (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const fq = (v) => (v == null ? '—' : Number(v).toLocaleString('en-US', { maximumFractionDigits: 6 }));
+// Prices go to the engine on the instrument's tick grid, which the engine requires.
+const snap = (v, tick) => (v > 0 && tick > 0 ? +(Math.round(v / tick) * tick).toFixed(8) : v);
+const kindLabel = (o) => o.kind.replace('_', ' ') + (o.triggered ? ' (triggered)' : '');
 const sgn = (v) => (v > 0 ? 'up' : v < 0 ? 'down' : '');
 const tFmt = (t, tf) => {
   const d = new Date(t * 1000), p = (n) => String(n).padStart(2, '0');
@@ -617,8 +620,8 @@ function paintTradeLines(d) {
     if (p.tp > 0) tag(yOf(p.tp), `TP ${fp(p.tp, d)}`, '#4ade80');
   }
   for (const o of a.orders.filter((x) => x.symbolId === S.symbol)) {
-    const px = o.kind === 'STOP' ? o.stop : o.limit;
-    tag(yOf(px), `${o.kind.replace('_', ' ')} ${o.side === 'LONG' ? 'BUY' : 'SELL'} ${fq(o.qty)}`, '#f59e0b');
+    const px = o.kind === 'STOP' || (o.kind === 'STOP_LIMIT' && !o.triggered) ? o.stop : o.limit;
+    tag(yOf(px), `${kindLabel(o)} ${o.side === 'LONG' ? 'BUY' : 'SELL'} ${fq(o.qty)}`, '#f59e0b');
   }
 }
 // drawings are kept in time/price, so they stay on the price they mark when you pan, zoom or change timeframe
@@ -855,7 +858,7 @@ function renderReplay() {
   $('replayBar').classList.toggle('open', on); $('replayBtn').classList.toggle('on', on);
   if (on) $('maker').classList.remove('open'); // the creator card would cover the replay controls
   $('rpPlay').textContent = S.replay.state === 'playing' ? '⏸' : '▶';
-  $('rpLabel').textContent = on ? `Replay ${S.replay.tf} · ${tFmt(S.replay.time, S.replay.tf)}` : 'Replay';
+  $('rpLabel').textContent = on ? `Replay ${S.replay.tf} · ${tFmt(S.replay.time, S.replay.tf)} · chart only` : 'Replay';
   for (const b of $('rpSpeeds').children) b.classList.toggle('on', +b.dataset.s === S.replay.speed);
 }
 
@@ -894,9 +897,9 @@ function renderTicket() {
   sb.disabled = !(qty > 0);
 }
 $('tkSubmit').onclick = async () => {
-  const msg = $('tkMsg'), num = (id) => (+$(id).value > 0 ? +$(id).value : 0);
+  const msg = $('tkMsg'), num = (id) => (+$(id).value > 0 ? +$(id).value : 0), tick = inst().tick, px = (id) => snap(num(id), tick);
   try {
-    const r = await S.be.placeOrder({ symbol: S.symbol, side: S.side, kind: S.kind, qty: num('tkQty'), price: num('tkLimit'), stop: num('tkStop'), sl: num('tkSl'), tp: num('tkTp') });
+    const r = await S.be.placeOrder({ symbol: S.symbol, side: S.side, kind: S.kind, qty: num('tkQty'), price: px('tkLimit'), stop: px('tkStop'), sl: px('tkSl'), tp: px('tkTp') });
     msg.className = 'msg ok'; msg.textContent = r.filled ? 'Order filled' : 'Order placed: waiting for price';
     loadAccount();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
@@ -939,13 +942,13 @@ function renderAccount() {
     <td>${fm(p.margin)}</td><td class="${sgn(p.pnl)}">${fm(p.pnl)}</td>
     <td><button class="act" data-mod="${p.id}">Save SL/TP</button> <button class="act" data-half="${p.id}" data-q="${p.qty}">Close ½</button> <button class="act red" data-close="${p.id}">Close</button></td></tr>`).join('')}</table>` : '<div class="empty">No open positions. Place an order from the order ticket.</div>';
   $('bOrd').innerHTML = A.orders.length ? `<table class="tbl"><tr><th>Symbol</th><th>Type</th><th>Side</th><th>Qty</th><th>Stop</th><th>Limit</th><th>SL</th><th>TP</th><th>Reserved</th><th></th></tr>${A.orders.map((o) => `<tr>
-    <td>${esc(symOf(o.symbolId))}</td><td>${o.kind.replace('_', ' ')}</td><td class="${o.side === 'LONG' ? 'up' : 'down'}">${o.side === 'LONG' ? 'BUY' : 'SELL'}</td><td>${fq(o.qty)}</td>
+    <td>${esc(symOf(o.symbolId))}</td><td>${kindLabel(o)}</td><td class="${o.side === 'LONG' ? 'up' : 'down'}">${o.side === 'LONG' ? 'BUY' : 'SELL'}</td><td>${fq(o.qty)}</td>
     <td>${o.stop > 0 ? fp(o.stop, decOf(o.symbolId)) : '—'}</td><td>${o.limit > 0 ? fp(o.limit, decOf(o.symbolId)) : '—'}</td><td>${o.sl > 0 ? fp(o.sl, decOf(o.symbolId)) : '—'}</td><td>${o.tp > 0 ? fp(o.tp, decOf(o.symbolId)) : '—'}</td>
     <td>${fm(o.reserved)}</td><td><button class="act red" data-cancel="${o.id}">Cancel</button></td></tr>`).join('')}</table>` : '<div class="empty">No pending orders.</div>';
-  const reason = { MANUAL: 'Manual', STOP_LOSS: 'Stop loss', TAKE_PROFIT: 'Take profit' };
+  const reason = { MANUAL: 'Manual', STOP_LOSS: 'Stop loss', TAKE_PROFIT: 'Take profit', LIQUIDATION: 'Liquidation' };
   $('bHist').innerHTML = A.closed.length ? `<table class="tbl"><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Fee</th><th>Reason</th></tr>${A.closed.map((c) => `<tr>
     <td>${new Date(c.ms).toLocaleTimeString()}</td><td>${esc(symOf(c.symbolId))}</td><td>${c.side}</td><td>${fq(c.qty)}</td><td>${fp(c.entry, decOf(c.symbolId))}</td><td>${fp(c.exit, decOf(c.symbolId))}</td>
-    <td class="${sgn(c.pnl)}">${fm(c.pnl)}</td><td>${fm(c.fee)}</td><td>${reason[c.reason] || c.reason}</td></tr>`).join('')}</table>` : '<div class="empty">Closed trades show up here.</div>';
+    <td class="${sgn(c.pnl)}">${fm(c.pnl)}</td><td>${fm(c.fee)}</td><td>${reason[c.reason] || esc(c.reason)}${c.partial ? ` · partial close, ${fq(c.remaining)} still open` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">Closed trades show up here.</div>';
   $('bFills').innerHTML = A.fills.length ? `<table class="tbl"><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th><th>Fee</th></tr>${A.fills.map((f) => `<tr>
     <td>${new Date(f.ms).toLocaleTimeString()}</td><td>${esc(symOf(f.symbolId))}</td><td class="${f.side === 'LONG' ? 'up' : 'down'}">${f.side === 'LONG' ? 'BUY' : 'SELL'}</td><td>${fq(f.qty)}</td><td>${fp(f.price, decOf(f.symbolId))}</td><td>${fm(f.fee)}</td></tr>`).join('')}</table>` : '<div class="empty">Every execution, with its fee, shows up here.</div>';
   renderTicket();
@@ -960,7 +963,11 @@ document.querySelector('footer').addEventListener('click', async (e) => {
   try {
     if (b.dataset.close) { const r = await S.be.closePosition(+b.dataset.close); toast('Position closed', `P&L ${fm(r.realizedPnl)} · fee ${fm(r.fee)}`); }
     else if (b.dataset.half) { const r = await S.be.closePosition(+b.dataset.half, +b.dataset.q / 2); toast('Closed half', `P&L ${fm(r.realizedPnl)}`); }
-    else if (b.dataset.mod) { const id = b.dataset.mod; await S.be.modifyPosition(+id, +$('sl' + id).value || 0, +$('tp' + id).value || 0); toast('Stop loss and take profit saved'); b.blur(); }
+    else if (b.dataset.mod) {
+      const id = b.dataset.mod, pos = (S.account.positions || []).find((x) => x.id === +id);
+      const tick = pos ? (S.instruments.find((i) => i.id === pos.symbolId) || {}).tick : 0;
+      await S.be.modifyPosition(+id, snap(+$('sl' + id).value || 0, tick), snap(+$('tp' + id).value || 0, tick)); toast('Stop loss and take profit saved'); b.blur();
+    }
     else if (b.dataset.cancel) { await S.be.cancelOrder(+b.dataset.cancel); toast('Order cancelled'); }
     else if (b.dataset.delal) { await S.be.deleteAlert(+b.dataset.delal); for (const list of Object.values(S.drawings)) for (const d of list) if (d.alertId === +b.dataset.delal) d.alertId = null; saveDrawings(); loadAlerts(); draw(); return; }
     else if (b.id === 'resetAcct') { if (!confirm('Reset the paper account to $100,000? Open positions and orders are removed.')) return; await S.be.resetAccount(); toast('Account reset', 'Back to $100,000.'); }
@@ -971,6 +978,11 @@ document.querySelector('footer').addEventListener('click', async (e) => {
 
 // ---------- live stream ----------
 S.be.subscribe((p) => {
+  if (p.feed && live) {
+    // The Binance stream went quiet: prices are frozen until it reconnects.
+    $('mode').textContent = p.feed === 'stale' ? 'LIVE · RECONNECTING…' : 'LIVE · BINANCE DATA';
+    $('mode').classList.toggle('live', p.feed !== 'stale');
+  }
   for (const q of p.quotes) S.quotes[q.id] = q;
   const mine = p.quotes.find((q) => q.id === S.symbol);
   if (mine && mine.replay !== S.replay.state) loadReplay();
@@ -983,8 +995,15 @@ S.be.subscribe((p) => {
   if (S.account) { S.account.account = p.account; renderAccountStrip(p.account); }
   for (const ev of p.events) {
     if (ev.type === 'alert') toast(`🔔 ${symOf(ev.symbolId)} crossed ${fp(ev.linePrice, decOf(ev.symbolId))}`, ev.label, 'warn');
-    if (ev.type === 'close') toast(`${ev.position.reason === 'STOP_LOSS' ? 'Stop loss' : 'Take profit'} hit · ${symOf(ev.position.symbolId)}`, `P&L ${fm(ev.position.pnl)}`, ev.position.pnl >= 0 ? '' : 'err');
-    if (ev.type === 'close') loadAccount();
+    if (ev.type === 'close') {
+      const why = { STOP_LOSS: 'Stop loss hit', TAKE_PROFIT: 'Take profit hit', LIQUIDATION: 'Liquidated: equity fell below maintenance margin' }[ev.position.reason] || 'Position closed';
+      toast(`${why} · ${symOf(ev.position.symbolId)}`, `P&L ${fm(ev.position.pnl)}`, ev.position.pnl >= 0 ? '' : 'err');
+      loadAccount();
+    }
+    if (ev.type === 'rejected') {
+      toast(`Order rejected · ${symOf(ev.order.symbolId)}`, `${kindLabel(ev.order)} ${ev.order.side === 'LONG' ? 'BUY' : 'SELL'} ${fq(ev.order.qty)}: not enough free margin when its price came`, 'err');
+      loadAccount();
+    }
   }
   renderQuotes(); draw();
 });

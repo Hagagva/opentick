@@ -7,10 +7,20 @@ use std::fmt::Write;
 use opentick_dom::OrderBook;
 use opentick_geometry::AlertLine;
 use opentick_indicators::IndicatorPoint;
-use opentick_types::{AccountSnapshot, Candle, CloseReason, ClosedPosition, Fill, Instrument, Order, OrderKind, Position, Side};
+use opentick_types::{AccountSnapshot, Candle, CloseReason, ClosedPosition, Fill, Instrument, Order, OrderKind, OrderStatus, Position, Side};
 
 pub fn micro(v: i64) -> f64 {
     (v as f64) / 1e6
+}
+
+/// A float that is safe to write as a JSON number: NaN and infinity become 0, so one bad
+/// value can never make a whole response unparsable.
+pub fn safe(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn candle_ok(c: &Candle) -> bool {
+    c.open.is_finite() && c.high.is_finite() && c.low.is_finite() && c.close.is_finite() && c.volume.is_finite()
 }
 
 pub fn escape(s: &str) -> String {
@@ -49,22 +59,36 @@ fn kind_str(kind: OrderKind) -> &'static str {
     }
 }
 
+fn status_str(status: OrderStatus) -> &'static str {
+    match status {
+        OrderStatus::Pending => "PENDING",
+        OrderStatus::Filled => "FILLED",
+        OrderStatus::Cancelled => "CANCELLED",
+        OrderStatus::Rejected => "REJECTED",
+    }
+}
+
 fn reason_str(reason: CloseReason) -> &'static str {
     match reason {
         CloseReason::Manual => "MANUAL",
         CloseReason::StopLoss => "STOP_LOSS",
         CloseReason::TakeProfit => "TAKE_PROFIT",
+        CloseReason::Liquidation => "LIQUIDATION",
     }
 }
 
 pub fn encode_candles(bars: &[Candle]) -> String {
     let mut s = String::with_capacity(bars.len() * 96 + 2);
     s.push('[');
+    let mut first = true;
     let mut i: usize = 0;
     while i < bars.len() {
-        if i > 0 { s.push(','); }
         let c = bars[i];
-        let _ = write!(s, "{{\"t\":{},\"o\":{:.6},\"h\":{:.6},\"l\":{:.6},\"c\":{:.6},\"v\":{:.3}}}", c.time, c.open, c.high, c.low, c.close, c.volume);
+        if candle_ok(&c) {
+            if !first { s.push(','); }
+            first = false;
+            let _ = write!(s, "{{\"t\":{},\"o\":{:.6},\"h\":{:.6},\"l\":{:.6},\"c\":{:.6},\"v\":{:.3}}}", c.time, c.open, c.high, c.low, c.close, c.volume);
+        }
         i += 1;
     }
     s.push(']');
@@ -134,8 +158,8 @@ pub fn encode_position(p: &Position) -> String {
 
 pub fn encode_order(o: &Order) -> String {
     format!(
-        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"kind\":\"{}\",\"qty\":{:.6},\"limit\":{:.6},\"stop\":{:.6},\"sl\":{:.6},\"tp\":{:.6},\"reserved\":{:.2},\"createdMs\":{}}}",
-        o.id, o.symbol_id, side_str(o.side), kind_str(o.kind), micro(o.qty_micro), micro(o.limit_price_micro),
+        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"kind\":\"{}\",\"status\":\"{}\",\"triggered\":{},\"qty\":{:.6},\"limit\":{:.6},\"stop\":{:.6},\"sl\":{:.6},\"tp\":{:.6},\"reserved\":{:.2},\"createdMs\":{}}}",
+        o.id, o.symbol_id, side_str(o.side), kind_str(o.kind), status_str(o.status), o.triggered, micro(o.qty_micro), micro(o.limit_price_micro),
         micro(o.stop_price_micro), micro(o.sl_micro), micro(o.tp_micro), micro(o.reserved_margin_micro), o.created_ms
     )
 }
@@ -149,13 +173,13 @@ pub fn encode_fill(f: &Fill) -> String {
 
 pub fn encode_closed(c: &ClosedPosition) -> String {
     format!(
-        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"qty\":{:.6},\"entry\":{:.6},\"exit\":{:.6},\"pnl\":{:.2},\"fee\":{:.2},\"reason\":\"{}\",\"ms\":{}}}",
+        "{{\"id\":{},\"symbolId\":{},\"side\":\"{}\",\"qty\":{:.6},\"entry\":{:.6},\"exit\":{:.6},\"pnl\":{:.2},\"fee\":{:.2},\"reason\":\"{}\",\"partial\":{},\"remaining\":{:.6},\"ms\":{}}}",
         c.id, c.symbol_id, side_str(c.side), micro(c.qty_micro), micro(c.entry_micro), micro(c.exit_micro),
-        micro(c.realized_pnl_micro), micro(c.fee_micro), reason_str(c.reason), c.closed_ms
+        micro(c.realized_pnl_micro), micro(c.fee_micro), reason_str(c.reason), c.partial, micro(c.remaining_qty_micro), c.closed_ms
     )
 }
 
-pub fn encode_account(snap: &AccountSnapshot, positions: &[Position], orders: &[Order], fills: &[Fill], closed: &[ClosedPosition]) -> String {
+pub fn encode_account(snap: &AccountSnapshot, positions: &[Position], orders: &[Order], fills: &[Fill], closed: &[ClosedPosition], rejected: &[Order]) -> String {
     let mut s = String::from("{\"account\":");
     s.push_str(&encode_snapshot(snap));
     s.push_str(",\"positions\":[");
@@ -187,6 +211,13 @@ pub fn encode_account(snap: &AccountSnapshot, positions: &[Position], orders: &[
         s.push_str(&encode_closed(&closed[closed.len() - 1 - m]));
         m += 1;
     }
+    s.push_str("],\"rejected\":[");
+    let mut r: usize = 0;
+    while r < rejected.len() && r < 100 {
+        if r > 0 { s.push(','); }
+        s.push_str(&encode_order(&rejected[rejected.len() - 1 - r]));
+        r += 1;
+    }
     s.push_str("]}");
     s
 }
@@ -195,7 +226,7 @@ pub fn encode_instrument(inst: &Instrument, last: f64, bid: f64, ask: f64, chang
     format!(
         "{{\"id\":{},\"symbol\":\"{}\",\"base\":\"{}\",\"quote\":\"{}\",\"tick\":{:.6},\"maxLeverage\":{},\"last\":{:.6},\"bid\":{:.6},\"ask\":{:.6},\"change24h\":{:.4}}}",
         inst.id, escape(&inst.symbol), escape(&inst.base_asset), escape(&inst.quote_asset), micro(inst.tick_size_micro),
-        inst.max_leverage, last, bid, ask, change_pct
+        inst.max_leverage, safe(last), safe(bid), safe(ask), safe(change_pct)
     )
 }
 
@@ -208,6 +239,6 @@ pub fn encode_alert(a: &AlertLine) -> String {
     };
     format!(
         "{{\"id\":{},\"symbolId\":{},\"kind\":\"{}\",\"t1\":{},\"p1\":{:.6},\"t2\":{},\"p2\":{:.6},\"enabled\":{},\"label\":\"{}\"}}",
-        a.id, a.symbol_id, kind, a.time1, a.price1, a.time2, a.price2, a.enabled, escape(&a.label)
+        a.id, a.symbol_id, kind, a.time1, safe(a.price1), a.time2, safe(a.price2), a.enabled, escape(&a.label)
     )
 }

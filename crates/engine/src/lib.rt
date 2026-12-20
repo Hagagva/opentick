@@ -16,8 +16,15 @@ use opentick_types::{
 pub const DEFAULT_FEE_BPS: i64 = 4;
 /// Leverage used for margin: required margin is notional / 10.
 pub const DEFAULT_LEVERAGE: i64 = 10;
-/// How many fills and closed trades the engine keeps.
+/// How many fills, closed trades and rejected orders the engine keeps.
 pub const HISTORY_LIMIT: usize = 500;
+/// Most pending orders the account may hold at once.
+pub const MAX_PENDING_ORDERS: usize = 200;
+/// Most open positions the account may hold at once.
+pub const MAX_POSITIONS: usize = 200;
+/// Maintenance margin is the used position margin divided by this: when equity falls
+/// below half the margin of the open positions, the engine liquidates.
+pub const MAINTENANCE_DIVISOR: i64 = 2;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum EngineError {
@@ -27,6 +34,8 @@ pub enum EngineError {
     OrderNotFound,
     PositionNotFound,
     NoMarketPrice,
+    TooManyOrders,
+    TooManyPositions,
 }
 
 impl EngineError {
@@ -38,6 +47,8 @@ impl EngineError {
             EngineError::OrderNotFound => "Order not found",
             EngineError::PositionNotFound => "Position not found",
             EngineError::NoMarketPrice => "No market price yet for this symbol",
+            EngineError::TooManyOrders => "Too many pending orders (the limit is 200)",
+            EngineError::TooManyPositions => "Too many open positions (the limit is 200)",
         }
     }
 }
@@ -51,6 +62,10 @@ pub struct PaperEngine {
     pub positions: Vec<Position>,
     pub fills: Vec<Fill>,
     pub closed: Vec<ClosedPosition>,
+    /// Pending orders the engine could not fill when their price came, newest last.
+    pub rejected: Vec<Order>,
+    /// How many orders have ever been rejected, so a caller can spot new ones.
+    pub rejected_total: u64,
     pub last_prices: Vec<(u32, i64)>,
 }
 
@@ -97,6 +112,13 @@ fn push_closed(list: &mut Vec<ClosedPosition>, item: ClosedPosition) {
     list.push(item);
 }
 
+fn push_order(list: &mut Vec<Order>, item: Order) {
+    if list.len() >= HISTORY_LIMIT {
+        list.remove(0);
+    }
+    list.push(item);
+}
+
 impl PaperEngine {
     pub fn new() -> PaperEngine {
         PaperEngine {
@@ -108,6 +130,8 @@ impl PaperEngine {
             positions: Vec::new(),
             fills: Vec::new(),
             closed: Vec::new(),
+            rejected: Vec::new(),
+            rejected_total: 0,
             last_prices: Vec::new(),
         }
     }
@@ -121,6 +145,7 @@ impl PaperEngine {
         self.positions.clear();
         self.fills.clear();
         self.closed.clear();
+        self.rejected.clear();
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -195,6 +220,9 @@ impl PaperEngine {
         if qty_micro <= 0 {
             return Err(EngineError::InvalidQuantity);
         }
+        if self.positions.len() >= MAX_POSITIONS {
+            return Err(EngineError::TooManyPositions);
+        }
         let last = match self.last_price(symbol_id) {
             Some(p) if p > 0 => p,
             _ => return Err(EngineError::NoMarketPrice),
@@ -222,6 +250,19 @@ impl PaperEngine {
             return Err(EngineError::InsufficientMargin);
         }
 
+        // Stop and Stop-Limit orders whose stop the market has already reached.
+        let stop_hit = (kind == OrderKind::Stop || kind == OrderKind::StopLimit)
+            && Self::stop_reached(side, stop_price_micro, last);
+        let fills_now = match kind {
+            OrderKind::Market => true,
+            OrderKind::Limit => Self::limit_reached(side, limit_price_micro, last),
+            OrderKind::Stop => stop_hit,
+            OrderKind::StopLimit => stop_hit && Self::limit_reached(side, limit_price_micro, last),
+        };
+        if !fills_now && self.orders.len() >= MAX_PENDING_ORDERS {
+            return Err(EngineError::TooManyOrders);
+        }
+
         let order_id = self.alloc_id();
         let mut order = Order {
             id: order_id,
@@ -235,21 +276,10 @@ impl PaperEngine {
             sl_micro,
             tp_micro,
             reserved_margin_micro: req_margin,
+            triggered: kind == OrderKind::StopLimit && stop_hit,
             created_ms: now_ms,
         };
 
-        let mut kind_now = kind;
-        if kind_now == OrderKind::Stop || kind_now == OrderKind::StopLimit {
-            if Self::stop_reached(side, stop_price_micro, last) {
-                kind_now = if kind_now == OrderKind::Stop { OrderKind::Market } else { OrderKind::Limit };
-                order.kind = kind_now;
-            }
-        }
-        let fills_now = match kind_now {
-            OrderKind::Market => true,
-            OrderKind::Limit => Self::limit_reached(side, limit_price_micro, last),
-            _ => false,
-        };
         if fills_now {
             order.status = OrderStatus::Filled;
             order.reserved_margin_micro = 0;
@@ -376,6 +406,8 @@ impl PaperEngine {
             realized_pnl_micro: pnl,
             fee_micro: fee,
             reason,
+            partial: close_qty < pos.qty_micro,
+            remaining_qty_micro: pos.qty_micro - close_qty,
             closed_ms: now_ms,
         };
         push_closed(&mut self.closed, closed);
@@ -413,12 +445,37 @@ impl PaperEngine {
         Err(EngineError::OrderNotFound)
     }
 
-    /// Applies a new price: fills pending orders it reaches, marks positions to market and
-    /// closes any whose stop loss or take profit it hits. Returns those closes.
+    /// Margin the open positions must keep: half the margin they use.
+    pub fn maintenance_margin_micro(&self) -> i64 {
+        let mut used: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.positions.len() {
+            used += self.positions[i].margin_micro;
+            i += 1;
+        }
+        used / MAINTENANCE_DIVISOR
+    }
+
+    /// Applies a new price: fills pending orders it reaches (checking margin again at the
+    /// fill price), marks positions to market, closes any whose stop loss or take profit it
+    /// hits, and liquidates while equity is below the maintenance margin. Returns the closes.
     pub fn mark(&mut self, symbol_id: u32, price_micro: i64, now_ms: u64) -> Vec<ClosedPosition> {
         self.set_last_price(symbol_id, price_micro);
 
-        // 1. Pending orders. A Stop-Limit whose stop is hit becomes a Limit order.
+        // 0. Value this symbol's open positions at the new price first, so the margin
+        //    check for fills below sees the account as it stands at this price.
+        let mut q: usize = 0;
+        while q < self.positions.len() {
+            if self.positions[q].symbol_id == symbol_id {
+                let pos = self.positions[q];
+                self.positions[q].current_micro = price_micro;
+                self.positions[q].unrealized_pnl_micro = calc_pnl_micro(pos.side, pos.entry_micro, price_micro, pos.qty_micro);
+            }
+            q += 1;
+        }
+
+        // 1. Pending orders. A Stop-Limit whose stop is hit is marked triggered and then
+        //    rests as a limit order; its kind stays StopLimit.
         let mut o_idx: usize = 0;
         while o_idx < self.orders.len() {
             let ord = self.orders[o_idx];
@@ -426,19 +483,30 @@ impl PaperEngine {
                 o_idx += 1;
                 continue;
             }
-            if ord.kind == OrderKind::StopLimit && Self::stop_reached(ord.side, ord.stop_price_micro, price_micro) {
-                self.orders[o_idx].kind = OrderKind::Limit;
+            if ord.kind == OrderKind::StopLimit && !ord.triggered && Self::stop_reached(ord.side, ord.stop_price_micro, price_micro) {
+                self.orders[o_idx].triggered = true;
             }
             let current = self.orders[o_idx];
             let trigger = match current.kind {
                 OrderKind::Limit => Self::limit_reached(current.side, current.limit_price_micro, price_micro),
                 OrderKind::Stop => Self::stop_reached(current.side, current.stop_price_micro, price_micro),
-                _ => false,
+                OrderKind::StopLimit => current.triggered && Self::limit_reached(current.side, current.limit_price_micro, price_micro),
+                OrderKind::Market => false,
             };
             if trigger {
                 let mut filled = self.orders.remove(o_idx);
-                filled.status = OrderStatus::Filled;
                 filled.reserved_margin_micro = 0;
+                // The order's reservation is released by removing it; check the margin the
+                // fill really needs at this price before opening the position.
+                let notional = notional_micro(price_micro, filled.qty_micro);
+                let needed = notional / DEFAULT_LEVERAGE + fee_micro(notional);
+                if needed > self.account_snapshot().free_margin_micro || self.positions.len() >= MAX_POSITIONS {
+                    filled.status = OrderStatus::Rejected;
+                    push_order(&mut self.rejected, filled);
+                    self.rejected_total += 1;
+                    continue;
+                }
+                filled.status = OrderStatus::Filled;
                 self.execute_fill(filled, price_micro, now_ms);
                 continue;
             }
@@ -480,6 +548,30 @@ impl PaperEngine {
                 closed.push(c);
             }
             c_idx += 1;
+        }
+
+        // 3. Liquidation: while equity is below the maintenance margin, close the position
+        //    with the largest loss.
+        let mut rounds: usize = 0;
+        while self.positions.len() > 0 && rounds <= MAX_POSITIONS {
+            let maintenance = self.maintenance_margin_micro();
+            if maintenance <= 0 || self.account_snapshot().equity_micro >= maintenance {
+                break;
+            }
+            let mut worst: usize = 0;
+            let mut k: usize = 1;
+            while k < self.positions.len() {
+                if self.positions[k].unrealized_pnl_micro < self.positions[worst].unrealized_pnl_micro {
+                    worst = k;
+                }
+                k += 1;
+            }
+            let id = self.positions[worst].id;
+            match self.close_with_reason(id, 0, CloseReason::Liquidation, now_ms) {
+                Ok(c) => closed.push(c),
+                Err(_) => break,
+            }
+            rounds += 1;
         }
         closed
     }

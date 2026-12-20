@@ -9,7 +9,7 @@ use opentick_adapters::{MarketDataProvider, SeedProvider};
 #[cfg(test)]
 use opentick_dom::OrderBook;
 #[cfg(test)]
-use opentick_engine::PaperEngine;
+use opentick_engine::{EngineError, PaperEngine};
 #[cfg(test)]
 use opentick_geometry::{AlertLine, evaluate_line_alerts};
 #[cfg(test)]
@@ -19,7 +19,7 @@ use opentick_replay::{ReplayController, ReplayState};
 #[cfg(test)]
 use opentick_series::{CandleSeries, find_bar_index, resample};
 #[cfg(test)]
-use opentick_types::{Candle, OrderKind, PRICE_SCALE, Side, Timeframe};
+use opentick_types::{Candle, CloseReason, OrderKind, OrderStatus, PRICE_SCALE, Side, Timeframe};
 
 #[cfg(test)]
 fn ramp(count: u64) -> Vec<Candle> {
@@ -158,4 +158,77 @@ fn seed_history_is_continuous() {
     let days = p.daily_history(1, 30, mins[0].time, mins[0].open);
     assert_eq!(days.len(), 30);
     assert!((days[29].close - mins[0].open).abs() < 1e-6);
+}
+
+#[test]
+fn stop_limit_keeps_its_kind_after_trigger() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 100 * PRICE_SCALE);
+    // Buy stop-limit: the stop is 102, the limit 101.
+    eng.place_order(1, Side::Long, OrderKind::StopLimit, PRICE_SCALE, 101 * PRICE_SCALE, 102 * PRICE_SCALE, 0, 0, 0).unwrap();
+    assert!(!eng.orders[0].triggered);
+    // 103 hits the stop but is above the limit: the order rests, still a Stop-Limit.
+    eng.mark(1, 103 * PRICE_SCALE, 1);
+    assert_eq!(eng.orders.len(), 1);
+    assert!(eng.orders[0].kind == OrderKind::StopLimit);
+    assert!(eng.orders[0].triggered);
+    // Back down to the limit: it fills.
+    eng.mark(1, 101 * PRICE_SCALE, 2);
+    assert_eq!(eng.orders.len(), 0);
+    assert_eq!(eng.positions.len(), 1);
+}
+
+#[test]
+fn pending_fill_rechecks_margin() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 100 * PRICE_SCALE);
+    // A buy limit at 95 for 5,000 reserves $47,500.
+    eng.place_order(1, Side::Long, OrderKind::Limit, 5_000 * PRICE_SCALE, 95 * PRICE_SCALE, 0, 0, 0, 0).unwrap();
+    // A long of 4,000 at 100 uses $40,000 of what is left.
+    eng.place_order(1, Side::Long, OrderKind::Market, 4_000 * PRICE_SCALE, 0, 0, 0, 0, 1).unwrap();
+    // At 95 that long is down $20,000, so the limit no longer has the margin it needs.
+    eng.mark(1, 95 * PRICE_SCALE, 2);
+    assert_eq!(eng.orders.len(), 0);
+    assert_eq!(eng.positions.len(), 1);
+    assert_eq!(eng.rejected.len(), 1);
+    assert!(eng.rejected[0].status == OrderStatus::Rejected);
+    assert_eq!(eng.rejected_total, 1);
+}
+
+#[test]
+fn liquidation_below_maintenance() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 100 * PRICE_SCALE);
+    // 9,000 at 100 uses $90,000 margin; maintenance is half of it, $45,000.
+    eng.place_order(1, Side::Long, OrderKind::Market, 9_000 * PRICE_SCALE, 0, 0, 0, 0, 0).unwrap();
+    // At 94 equity is $45,640: still above maintenance.
+    assert_eq!(eng.mark(1, 94 * PRICE_SCALE, 1).len(), 0);
+    assert_eq!(eng.positions.len(), 1);
+    // At 93 equity is $36,640: the engine liquidates.
+    let closed = eng.mark(1, 93 * PRICE_SCALE, 2);
+    assert_eq!(closed.len(), 1);
+    assert!(closed[0].reason == CloseReason::Liquidation);
+    assert_eq!(eng.positions.len(), 0);
+}
+
+#[test]
+fn partial_close_flag_and_limits() {
+    let mut eng = PaperEngine::new();
+    eng.set_last_price(1, 100 * PRICE_SCALE);
+    eng.place_order(1, Side::Long, OrderKind::Market, 2 * PRICE_SCALE, 0, 0, 0, 0, 0).unwrap();
+    let id = eng.positions[0].id;
+    let part = eng.close_position(id, PRICE_SCALE, 1).unwrap();
+    assert!(part.partial);
+    assert_eq!(part.remaining_qty_micro, PRICE_SCALE);
+    let rest = eng.close_position(id, 0, 2).unwrap();
+    assert!(!rest.partial);
+    assert_eq!(rest.remaining_qty_micro, 0);
+    // At most 200 pending orders.
+    let mut n: usize = 0;
+    while n < 200 {
+        eng.place_order(1, Side::Long, OrderKind::Limit, PRICE_SCALE / 100, 50 * PRICE_SCALE, 0, 0, 0, 3).unwrap();
+        n += 1;
+    }
+    let over = eng.place_order(1, Side::Long, OrderKind::Limit, PRICE_SCALE / 100, 50 * PRICE_SCALE, 0, 0, 0, 4);
+    assert!(match over { Err(EngineError::TooManyOrders) => true, _ => false });
 }

@@ -1,63 +1,139 @@
-//! A small HTTP/1.1 reader and writer: one request per connection.
+//! A small, strict HTTP/1.1 reader and writer: one request per connection, parameters in
+//! the query string, no request bodies.
 
 #![dialect(Rust)]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub query: String,
+    /// Lower-cased values of the headers the server checks.
+    pub host: String,
+    pub origin: String,
+    pub fetch_site: String,
+    pub opentick_header: bool,
+    /// Value of X-OpenTick-Token, for servers started with OPENTICK_TOKEN.
+    pub token: String,
 }
 
-const MAX_HEADER_BYTES: usize = 16_384;
-
-/// Reads until the end of the headers. Parameters travel in the query string, so a
-/// body, if any, is ignored.
-pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
-    let mut data: Vec<u8> = Vec::with_capacity(1024);
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = match stream.read(&mut buf) {
-            Ok(k) => k,
-            Err(_) => return None,
-        };
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n]);
-        if contains_header_end(&data) || data.len() >= MAX_HEADER_BYTES {
-            break;
-        }
-    }
-    if data.len() == 0 {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&data).into_owned();
-    let first_line = raw.split("\r\n").next()?;
-    let mut tokens = first_line.split_whitespace();
-    let method = String::from(tokens.next()?);
-    let target = tokens.next()?;
-    let mut pq = target.splitn(2, '?');
-    let path = String::from(pq.next().unwrap_or("/"));
-    let query = String::from(pq.next().unwrap_or(""));
-    Some(HttpRequest { method, path, query })
+/// What reading a request produced.
+pub enum ReadOutcome {
+    Request(HttpRequest),
+    /// A malformed or unsupported request: reply with this status and message.
+    Reject(&'static str, &'static str),
+    /// The client sent nothing or went away: close quietly.
+    Closed,
 }
 
-fn contains_header_end(data: &[u8]) -> bool {
+pub const MAX_HEADER_BYTES: usize = 16_384;
+/// The whole request head must arrive within this time, however slowly it trickles in.
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+
+fn header_end(data: &[u8]) -> Option<usize> {
     let n = data.len();
-    if n < 4 {
-        return false;
-    }
     let mut i: usize = 0;
     while i + 4 <= n {
         if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
-            return true;
+            return Some(i);
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// Reads one request head. The head must be complete (end with a blank line) within
+/// MAX_HEADER_BYTES and HEADER_DEADLINE, the request line must be "METHOD target HTTP/1.x",
+/// and the request must not carry a body.
+pub fn read_http_request(stream: &mut TcpStream) -> ReadOutcome {
+    let started = Instant::now();
+    let mut data: Vec<u8> = Vec::with_capacity(1024);
+    let mut buf = [0u8; 4096];
+    let mut end: usize = 0;
+    loop {
+        if let Some(e) = header_end(&data) {
+            end = e;
+            break;
+        }
+        if data.len() >= MAX_HEADER_BYTES {
+            return ReadOutcome::Reject("431 Request Header Fields Too Large", "Request headers are too large");
+        }
+        if started.elapsed() > HEADER_DEADLINE {
+            return ReadOutcome::Reject("408 Request Timeout", "The request took too long to arrive");
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(k) => k,
+            Err(_) => {
+                return if data.len() == 0 { ReadOutcome::Closed } else { ReadOutcome::Reject("408 Request Timeout", "The request took too long to arrive") };
+            }
+        };
+        if n == 0 {
+            return if data.len() == 0 { ReadOutcome::Closed } else { ReadOutcome::Reject("400 Bad Request", "Incomplete request headers") };
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+
+    let head = String::from_utf8_lossy(&data[..end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let first_line = match lines.next() {
+        Some(l) => l,
+        None => return ReadOutcome::Reject("400 Bad Request", "Missing request line"),
+    };
+    let mut tokens = first_line.split_whitespace();
+    let method = match tokens.next() {
+        Some(m) => String::from(m),
+        None => return ReadOutcome::Reject("400 Bad Request", "Missing method"),
+    };
+    let target = match tokens.next() {
+        Some(t) => t,
+        None => return ReadOutcome::Reject("400 Bad Request", "Missing request target"),
+    };
+    match tokens.next() {
+        Some(v) if v == "HTTP/1.1" || v == "HTTP/1.0" => {}
+        _ => return ReadOutcome::Reject("505 HTTP Version Not Supported", "Only HTTP/1.0 and HTTP/1.1 are supported"),
+    }
+    if tokens.next().is_some() || !target.starts_with("/") {
+        return ReadOutcome::Reject("400 Bad Request", "Malformed request line");
+    }
+
+    let mut host = String::new();
+    let mut origin = String::new();
+    let mut fetch_site = String::new();
+    let mut opentick_header = false;
+    let mut token = String::new();
+    for line in lines {
+        let (name, value) = match line.split_once(':') {
+            Some(p) => p,
+            None => return ReadOutcome::Reject("400 Bad Request", "Malformed header line"),
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if value != "0" {
+                return ReadOutcome::Reject("413 Payload Too Large", "Request bodies are not supported; send parameters in the query string");
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return ReadOutcome::Reject("501 Not Implemented", "Transfer-Encoding is not supported; send parameters in the query string");
+        } else if name.eq_ignore_ascii_case("host") {
+            host = value.to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = value.to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            fetch_site = value.to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("x-opentick-token") {
+            token = String::from(value);
+        } else if name.eq_ignore_ascii_case("x-opentick") {
+            opentick_header = true;
+        }
+    }
+
+    let mut pq = target.splitn(2, '?');
+    let path = String::from(pq.next().unwrap_or("/"));
+    let query = String::from(pq.next().unwrap_or(""));
+    ReadOutcome::Request(HttpRequest { method, path, query, host, origin, fetch_site, opentick_header, token })
 }
 
 fn hex_value(c: u8) -> Option<u8> {
@@ -113,31 +189,60 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn param_u64(query: &str, key: &str, default: u64) -> u64 {
+/// Largest price or quantity the API accepts. It keeps every amount, and every price times
+/// quantity, far inside the fixed-point range.
+pub const MAX_INPUT_VALUE: f64 = 1_000_000_000.0;
+
+/// An optional whole number: Ok(None) when absent, Err when present but not a valid number.
+pub fn opt_u64(query: &str, key: &str) -> Result<Option<u64>, String> {
     match query_param(query, key) {
+        None => Ok(None),
         Some(v) => match v.trim().parse::<u64>() {
-            Ok(n) => n,
-            Err(_) => default,
+            Ok(n) => Ok(Some(n)),
+            Err(_) => Err(format!("Parameter '{}' must be a whole number", key)),
         },
-        None => default,
     }
 }
 
-pub fn param_f64(query: &str, key: &str, default: f64) -> f64 {
+/// A whole number with a default when absent.
+pub fn param_u64(query: &str, key: &str, default: u64) -> Result<u64, String> {
+    match opt_u64(query, key) {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => Ok(default),
+        Err(e) => Err(e),
+    }
+}
+
+/// An optional amount: Ok(None) when absent. When present it must be a finite number from
+/// 0 to MAX_INPUT_VALUE, so it converts to micro-units without overflow.
+pub fn opt_amount(query: &str, key: &str) -> Result<Option<f64>, String> {
     match query_param(query, key) {
+        None => Ok(None),
         Some(v) => match v.trim().parse::<f64>() {
             Ok(n) => {
-                if n.is_finite() { n } else { default }
+                if !n.is_finite() || n < 0.0 || n > MAX_INPUT_VALUE {
+                    Err(format!("Parameter '{}' must be a number from 0 to 1000000000", key))
+                } else {
+                    Ok(Some(n))
+                }
             }
-            Err(_) => default,
+            Err(_) => Err(format!("Parameter '{}' must be a number", key)),
         },
-        None => default,
+    }
+}
+
+/// An amount that defaults to 0 when absent.
+pub fn amount_or_zero(query: &str, key: &str) -> Result<f64, String> {
+    match opt_amount(query, key) {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => Ok(0.0),
+        Err(e) => Err(e),
     }
 }
 
 pub fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -158,7 +263,7 @@ pub fn write_error(stream: &mut TcpStream, status: &str, message: &str) {
 
 /// Starts a Server-Sent Events stream. Returns false if the client has gone.
 pub fn start_event_stream(stream: &mut TcpStream) -> bool {
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n";
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n";
     stream.write_all(header.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 

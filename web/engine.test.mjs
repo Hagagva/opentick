@@ -81,6 +81,60 @@ test('stop and stop-limit orders', () => {
   assert.equal(e.orders.length, 0);
 });
 
+test('stop-limit keeps its kind after trigger', () => {
+  const e = new OT.PaperEngine();
+  e.setLastPrice(1, 100 * S);
+  e.placeOrder(1, 'LONG', 'STOP_LIMIT', S, 101 * S, 102 * S, 0, 0, 0);
+  assert.equal(e.orders[0].triggered, false);
+  e.mark(1, 103 * S, 1); // stop hit, but above the limit: it rests, still a Stop-Limit
+  assert.equal(e.orders.length, 1);
+  assert.equal(e.orders[0].kind, 'STOP_LIMIT');
+  assert.equal(e.orders[0].triggered, true);
+  e.mark(1, 101 * S, 2);
+  assert.equal(e.orders.length, 0);
+  assert.equal(e.positions.length, 1);
+});
+
+test('pending fill rechecks margin', () => {
+  const e = new OT.PaperEngine();
+  e.setLastPrice(1, 100 * S);
+  e.placeOrder(1, 'LONG', 'LIMIT', 5000 * S, 95 * S, 0, 0, 0, 0);
+  e.placeOrder(1, 'LONG', 'MARKET', 4000 * S, 0, 0, 0, 0, 1);
+  e.mark(1, 95 * S, 2); // the long is down $20,000: the limit lacks margin at the fill
+  assert.equal(e.orders.length, 0);
+  assert.equal(e.positions.length, 1);
+  assert.equal(e.rejected.length, 1);
+  assert.equal(e.rejected[0].status, 'REJECTED');
+  assert.equal(e.rejectedTotal, 1);
+});
+
+test('liquidation below maintenance', () => {
+  const e = new OT.PaperEngine();
+  e.setLastPrice(1, 100 * S);
+  e.placeOrder(1, 'LONG', 'MARKET', 9000 * S, 0, 0, 0, 0, 0);
+  assert.equal(e.mark(1, 94 * S, 1).length, 0); // equity $45,640, maintenance $45,000
+  assert.equal(e.positions.length, 1);
+  const closed = e.mark(1, 93 * S, 2); // equity $36,640
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].reason, 'LIQUIDATION');
+  assert.equal(e.positions.length, 0);
+});
+
+test('partial close flag and limits', () => {
+  const e = new OT.PaperEngine();
+  e.setLastPrice(1, 100 * S);
+  e.placeOrder(1, 'LONG', 'MARKET', 2 * S, 0, 0, 0, 0, 0);
+  const id = e.positions[0].id;
+  const part = e.closePosition(id, S, 1);
+  assert.equal(part.partial, true);
+  assert.equal(part.remaining, S);
+  const rest = e.closePosition(id, 0, 2);
+  assert.equal(rest.partial, false);
+  assert.equal(rest.remaining, 0);
+  for (let n = 0; n < 200; n++) e.placeOrder(1, 'LONG', 'LIMIT', S / 100, 50 * S, 0, 0, 0, 3);
+  assert.throws(() => e.placeOrder(1, 'LONG', 'LIMIT', S / 100, 50 * S, 0, 0, 0, 4), /Too many pending orders/);
+});
+
 test('series and book', () => {
   const book = OT.syntheticBook(1, 96500 * S, 100000, 10);
   assert.equal(book.bids.length, 10);
@@ -148,6 +202,62 @@ const rc = await be.candles({ symbol: 1, tf: '1h', limit: 500 });
 assert.equal(rc.candles[rc.candles.length - 1].t, rp.time);
 await be.replayAction({ symbol: 1, action: 'stop' });
 
+// ---------- request checks, rejected-order events and replay anchoring ----------
+{
+  const b2 = new OT.LocalBackend({ autoTick: false, nowSec: 1797700000 });
+  await assert.rejects(b2.placeOrder({ symbol: 1, kind: 'MARKET', qty: 0.1 }), /side' is required/);
+  await assert.rejects(b2.placeOrder({ symbol: 1, side: 'LNG', kind: 'MARKET', qty: 0.1 }), /must be LONG, SHORT/);
+  await assert.rejects(b2.placeOrder({ symbol: 1, side: 'LONG', kind: 'MARKET', qty: 'abc' }), /must be a number/);
+  await assert.rejects(b2.placeOrder({ symbol: 1, side: 'LONG', kind: 'MARKET', qty: 1e12 }), /from 0 to 1000000000/);
+  await assert.rejects(b2.placeOrder({ symbol: 1, side: 'LONG', kind: 'LIMIT', qty: 0.1, price: 1.234 }), /multiples of the tick size/);
+  const ok = await b2.placeOrder({ symbol: 1, side: 'buy', kind: 'market', qty: 0.1 });
+  assert.ok(ok.filled);
+  const pos = (await b2.account()).positions[0];
+  await assert.rejects(b2.closePosition(pos.id, 0), /greater than zero/);
+  const half = await b2.closePosition(pos.id, 0.05);
+  assert.equal(half.partial, true);
+  const full = await b2.closePosition(pos.id);
+  assert.equal(full.partial, false);
+  const hist = (await b2.account()).closed;
+  assert.equal(hist.length, 2);
+  assert.equal(hist[1].partial, true);
+  assert.ok(Math.abs(hist[1].remaining - 0.05) < 1e-9);
+  // alerts are capped at 200
+  const lastPx = (await b2.instruments())[0].last;
+  for (let i = 0; i < 200; i++) await b2.createAlert({ symbol: 1, kind: 'horizontal', p1: lastPx * 2 });
+  await assert.rejects(b2.createAlert({ symbol: 1, kind: 'horizontal', p1: lastPx * 2 }), /Too many alerts/);
+  // a pending order that loses its margin before its price comes is reported as rejected
+  const b3 = new OT.LocalBackend({ autoTick: false, nowSec: 1797700000, minutes: 1440 });
+  const m3 = b3.markets[0];
+  b3.nextPrice = () => ({ price: m3.next, vol: 1 });
+  m3.next = m3.last;
+  const px = Math.round(m3.last); // BTC ticks are 0.01, so a whole number is on the grid
+  b3.engine.setLastPrice(1, OT.toMicro(px)); m3.last = px; m3.next = px;
+  const qtyLimit = Math.floor(47000 / (px * 0.95 / 10)) / 1; // reserves about $47,000
+  await b3.placeOrder({ symbol: 1, side: 'LONG', kind: 'LIMIT', qty: qtyLimit, price: Math.round(px * 0.95) });
+  await b3.placeOrder({ symbol: 1, side: 'LONG', kind: 'MARKET', qty: Math.floor(40000 / (px / 10)) });
+  const evs = [];
+  b3.subscribe((p) => evs.push(...p.events));
+  m3.next = Math.round(px * 0.95);
+  b3.tick(1797700000000);
+  assert.equal(evs.filter((e) => e.type === 'rejected').length, 1, 'rejected event');
+  assert.equal((await b3.account()).rejected.length, 1);
+  // replay stays on the same bar as the history grows (time-anchored cursor)
+  const b4 = new OT.LocalBackend({ autoTick: false, nowSec: 1797700000, minutes: 1440 });
+  const st = await b4.replayAction({ symbol: 1, action: 'start', tf: '1m', index: 100 });
+  assert.equal(st.chartOnly, true);
+  const m4 = b4.markets[0];
+  for (let i = 1; i <= 5; i++) b4.tick((1797700000 + i * 60) * 1000); // five new minutes, replay paused
+  const after = await b4.replay(1);
+  assert.equal(after.time, st.time, 'paused replay keeps its bar');
+  assert.ok(after.len > st.len, 'replay length follows the history');
+  m4.minutes = m4.minutes.slice(10); // older history trimmed
+  b4.tick((1797700000 + 6 * 60) * 1000);
+  const trimmed = await b4.replay(1);
+  assert.equal(trimmed.time, st.time, 'trimming earlier bars keeps the replay on its bar');
+  console.log('ok   request checks, rejected-order events, replay anchoring');
+}
+
 // ---------- live backend, against a fake Binance ----------
 {
   const now = Math.floor(Date.now() / 1000);
@@ -195,6 +305,24 @@ await be.replayAction({ symbol: 1, action: 'stop' });
   const w = await live.candles({ symbol: 1, tf: '1w', limit: 10 });
   assert.equal(w.candles[w.candles.length - 1].c, 47200);
   // paper trading at the live price
+  // trades with ids: an older id (replayed after a reconnect) is ignored
+  sock.onmessage({ data: JSON.stringify({ data: { e: 'aggTrade', s: 'BTCUSDT', a: 10, p: '47200', q: '0.1' } }) });
+  sock.onmessage({ data: JSON.stringify({ data: { e: 'aggTrade', s: 'BTCUSDT', a: 9, p: '1', q: '0.1' } }) });
+  sock.onmessage({ data: JSON.stringify({ data: { e: 'aggTrade', s: 'BTCUSDT', a: 11, p: 'NaN', q: '0.1' } }) });
+  assert.equal(live.markets[0].last, 47200, 'out-of-order and invalid trades are skipped');
+  // no messages for 15 s: the feed is stale, ticks stop marking, the socket is reopened
+  const before = sock;
+  live.lastMsg = Date.now() - 20000; live.openedAt = Date.now() - 20000;
+  live.checkFeed(Date.now());
+  assert.equal(live.stale, true);
+  assert.notEqual(sock, before, 'a new socket was opened');
+  const n0 = seen.length;
+  live.tick(Date.now());
+  assert.equal(seen[n0].feed, 'stale');
+  sock.onmessage({ data: JSON.stringify({ data: { e: 'aggTrade', s: 'BTCUSDT', a: 12, p: '47200', q: '0.1' } }) });
+  assert.equal(live.stale, false, 'a message ends the stale state');
+  live.tick(Date.now());
+  assert.equal(seen[seen.length - 1].feed, 'live');
   const r = await live.placeOrder({ symbol: 1, side: 'LONG', kind: 'MARKET', qty: 0.1 });
   assert.ok(r.filled);
   assert.equal((await live.account()).positions[0].entry, 47200);
@@ -208,4 +336,18 @@ await be.replayAction({ symbol: 1, action: 'stop' });
   await assert.rejects(OT.LiveBackend.create({ fetch: async () => ({ ok: false, status: 451, json: async () => ({}) }), WebSocket: FakeWS }));
   console.log('ok   live backend (fake Binance): candles, stream, alerts, orders, depth, replay, fallback');
 }
-console.log(`\n${passed + 2} tests passed`);
+// ---------- remote backend: sends X-OpenTick, and a full close sends no qty ----------
+{
+  const sent = [];
+  globalThis.fetch = async (url, init) => { sent.push({ url, init }); return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
+  const rb = new OT.RemoteBackend('', 'secret');
+  await rb.closePosition(7);
+  await rb.closePosition(7, 0.5);
+  assert.equal(sent[0].url, '/api/positions/close?id=7');
+  assert.equal(sent[1].url, '/api/positions/close?id=7&qty=0.5');
+  assert.equal(sent[0].init.headers['X-OpenTick'], '1');
+  assert.equal(sent[0].init.headers['X-OpenTick-Token'], 'secret');
+  delete globalThis.fetch;
+  console.log('ok   remote backend: request header, token and close parameters');
+}
+console.log(`\n${passed + 4} tests passed`);
